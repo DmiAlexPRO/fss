@@ -1,0 +1,30 @@
+services:
+  frontend:
+    build: !reset null
+    image: ${FSS_FRONTEND_IMAGE:?release manifest must supply FSS_FRONTEND_IMAGE}
+    ports: !override
+      - '${FSS_PUBLIC_BIND_IP:-0.0.0.0}:${FSS_PUBLIC_HTTPS_PORT:-443}:8443'
+    restart: unless-stopped
+    labels:
+      org.opencontainers.image.version: ${FSS_RELEASE_VERSION-}
+  app:
+    build: !reset null
+    image: ${FSS_APP_IMAGE:?release manifest must supply FSS_APP_IMAGE}
+    restart: unless-stopped
+    labels:
+      org.opencontainers.image.version: ${FSS_RELEASE_VERSION-}
+  migrate:
+    build: !reset null
+    image: ${FSS_APP_IMAGE:?release manifest must supply FSS_APP_IMAGE}
+  operator:
+    build: !reset null
+    image: ${FSS_APP_IMAGE:?release manifest must supply FSS_APP_IMAGE}
+  db:
+    build: !reset null
+    image: ${FSS_DB_IMAGE:?release manifest must supply FSS_DB_IMAGE}
+    restart: unless-stopped
+
+networks:
+  edge:
+    driver_opts:
+      com.docker.network.bridge.name: ${FSS_EDGE_BRIDGE:-fss-edge}

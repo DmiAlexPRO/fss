@@ -1,0 +1,241 @@
+name: fss
+
+x-runtime-security: &runtime-security
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  pids_limit: ${FSS_RUNTIME_PIDS_LIMIT-128}
+  ulimits:
+    nofile:
+      soft: ${FSS_RUNTIME_NOFILE-4096}
+      hard: ${FSS_RUNTIME_NOFILE-4096}
+  logging:
+    driver: local
+
+x-backend: &backend
+  <<: *runtime-security
+  image: fss-app:local
+  build: ./backend
+  user: '10001:10001'
+  networks: [database]
+  mem_limit: ${FSS_APP_MEMORY_LIMIT-1g}
+  cpus: ${FSS_APP_CPUS-2}
+
+x-postgres-client: &postgres-client
+  FSS_POSTGRES_HOST: db
+  FSS_POSTGRES_PORT: '5432'
+  FSS_POSTGRES_DB: ${POSTGRES_DB:-fss}
+  FSS_POSTGRES_CA_FILE: /run/fss/db/ca.crt
+  FSS_POSTGRES_CERT_FILE: /run/fss/db/client.crt
+  FSS_POSTGRES_KEY_FILE: /run/fss/db/client.key
+  FSS_DB_MAX_CONNECTIONS: ${FSS_DB_MAX_CONNECTIONS-12}
+  FSS_DB_CONNECT_TIMEOUT_SECONDS: ${FSS_DB_CONNECT_TIMEOUT_SECONDS-5}
+
+x-file-transfer: &file-transfer
+  FSS_MAX_BATCH_BYTES: ${FSS_MAX_BATCH_BYTES-104857600}
+  FSS_UPLOAD_READ_TIMEOUT_SECONDS: ${FSS_UPLOAD_READ_TIMEOUT_SECONDS-30}
+  FSS_UPLOAD_TIMEOUT_SECONDS: ${FSS_UPLOAD_TIMEOUT_SECONDS-300}
+  FSS_DOWNLOAD_TIMEOUT_SECONDS: ${FSS_DOWNLOAD_TIMEOUT_SECONDS-600}
+  FSS_REQUEST_TIMEOUT_SECONDS: ${FSS_REQUEST_TIMEOUT_SECONDS-15}
+
+x-password-policy: &password-policy
+  FSS_MIN_PASSWORD_CHARACTERS: ${FSS_MIN_PASSWORD_CHARACTERS-15}
+  FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
+
+services:
+  frontend:
+    <<: *runtime-security
+    image: fss-frontend:local
+    build: ./frontend
+    user: '101:101'
+    ports:
+      - '${FSS_BIND_IP:-127.0.0.1}:${FSS_HTTPS_PORT:-8443}:8443'
+    networks:
+      proxy: {}
+      edge: { gw_priority: 1 }
+    dns: ['127.0.0.1']
+    mem_limit: ${FSS_FRONTEND_MEMORY_LIMIT-128m}
+    cpus: ${FSS_FRONTEND_CPUS-1}
+    environment:
+      <<: *file-transfer
+      FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
+      FSS_PROXY_LOGIN_RATE_PER_MINUTE: ${FSS_PROXY_LOGIN_RATE_PER_MINUTE-30}
+      FSS_PROXY_LOGIN_BURST: ${FSS_PROXY_LOGIN_BURST-20}
+      FSS_PROXY_CLIENT_CONNECTIONS: ${FSS_PROXY_CLIENT_CONNECTIONS-32}
+      FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS: ${FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS-30}
+    tmpfs:
+      - /tmp:mode=0700,uid=101,gid=101,size=16m
+    volumes:
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/frontend
+        target: /run/fss/frontend
+        read_only: true
+        bind: { create_host_path: false }
+    depends_on:
+      app: { condition: service_healthy }
+    healthcheck:
+      test: ['CMD', 'nginx', '-e', 'stderr', '-t', '-q']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  app:
+    <<: *backend
+    command: ['serve']
+    networks: [proxy, database]
+    stop_grace_period: ${FSS_APP_STOP_GRACE_PERIOD-40s}
+    environment:
+      <<: [*postgres-client, *file-transfer, *password-policy]
+      FSS_POSTGRES_USER: fss_app
+      FSS_HTTP_ADDR: ':8443'
+      FSS_PUBLIC_ORIGIN: ${FSS_PUBLIC_ORIGIN:-https://localhost:8443}
+      FSS_TLS_CERT_FILE: /run/fss/tls/server.crt
+      FSS_TLS_KEY_FILE: /run/fss/tls/server.key
+      FSS_CLIENT_CA_FILE: /run/fss/tls/ca.crt
+      FSS_FRONTEND_IDENTITY: frontend
+      FSS_UPLOAD_DIR: /app/uploads
+      FSS_MAX_FILE_BYTES: ${FSS_MAX_FILE_BYTES-26214400}
+      FSS_MAX_UPLOAD_FILES: ${FSS_MAX_UPLOAD_FILES-10}
+      FSS_MAX_DELETE_IDS: ${FSS_MAX_DELETE_IDS-100}
+      FSS_QUOTA_BYTES: ${FSS_QUOTA_BYTES-2147483648}
+      FSS_QUOTA_FILES: ${FSS_QUOTA_FILES-1000}
+      FSS_MAX_FILENAME_BYTES: ${FSS_MAX_FILENAME_BYTES-255}
+      FSS_UPLOADS_PER_USER: ${FSS_UPLOADS_PER_USER-2}
+      FSS_UPLOADS_GLOBAL: ${FSS_UPLOADS_GLOBAL-4}
+      FSS_DOWNLOADS_PER_USER: ${FSS_DOWNLOADS_PER_USER-4}
+      FSS_DOWNLOADS_GLOBAL: ${FSS_DOWNLOADS_GLOBAL-16}
+      FSS_VOLUME_RESERVE_BYTES: ${FSS_VOLUME_RESERVE_BYTES-1073741824}
+      FSS_VOLUME_RESERVE_PERCENT: ${FSS_VOLUME_RESERVE_PERCENT-5}
+      FSS_VOLUME_RESERVE_INODES: ${FSS_VOLUME_RESERVE_INODES-32}
+      FSS_SESSION_TTL_SECONDS: ${FSS_SESSION_TTL_SECONDS-28800}
+      FSS_SESSION_IDLE_TIMEOUT_SECONDS: ${FSS_SESSION_IDLE_TIMEOUT_SECONDS-1800}
+      FSS_MAX_SESSIONS: ${FSS_MAX_SESSIONS-5}
+      FSS_LOGIN_ATTEMPTS_PER_LOGIN: ${FSS_LOGIN_ATTEMPTS_PER_LOGIN-10}
+      FSS_LOGIN_ATTEMPTS_PER_IP: ${FSS_LOGIN_ATTEMPTS_PER_IP-50}
+      FSS_LOGIN_WINDOW_SECONDS: ${FSS_LOGIN_WINDOW_SECONDS-900}
+      FSS_PASSWORD_HASH_SLOTS: ${FSS_PASSWORD_HASH_SLOTS-2}
+    tmpfs:
+      - /tmp:mode=0700,uid=10001,gid=10001,size=16m
+    volumes:
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/app-db
+        target: /run/fss/db
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/app
+        target: /run/fss/tls
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${FSS_UPLOADS_HOST_PATH:-/srv/fss/uploads}
+        target: /app/uploads
+        bind: { create_host_path: false }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ['CMD', '/fss', 'healthcheck']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    <<: *backend
+    image: fss-migrate:local
+    command: ['migrate']
+    environment:
+      <<: *postgres-client
+      FSS_POSTGRES_USER: fss_migrator
+    volumes:
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/migrator
+        target: /run/fss/db
+        read_only: true
+        bind: { create_host_path: false }
+    depends_on:
+      db: { condition: service_healthy }
+
+  operator:
+    <<: *backend
+    image: fss-operator:local
+    profiles: [operator]
+    command: ['account']
+    environment:
+      <<: [*postgres-client, *password-policy]
+      FSS_POSTGRES_USER: fss_operator
+      FSS_PASSWORD_BLOCKLIST_FILE: /run/fss/db/password-blocklist.txt
+    volumes:
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/operator
+        target: /run/fss/db
+        read_only: true
+        bind: { create_host_path: false }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  db:
+    <<: *runtime-security
+    image: fss-db:local
+    build: ./deploy/postgres
+    user: '999:999'
+    networks: [database]
+    mem_limit: ${FSS_POSTGRES_MEMORY_LIMIT-768m}
+    cpus: ${FSS_POSTGRES_CPUS-2}
+    shm_size: ${FSS_POSTGRES_SHM_SIZE-128m}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fss}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/fss/db/bootstrap-password
+      POSTGRES_INITDB_ARGS: '--auth-local=peer --auth-host=scram-sha-256'
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - ssl_cert_file=/run/fss/db/server.crt
+      - -c
+      - ssl_key_file=/run/fss/db/server.key
+      - -c
+      - ssl_ca_file=/run/fss/db/ca.crt
+      - -c
+      - hba_file=/etc/fss/pg_hba.conf
+    tmpfs:
+      - /tmp:mode=0700,uid=999,gid=999,size=16m
+      - /var/run/postgresql:mode=0700,uid=999,gid=999,size=8m
+    volumes:
+      - type: bind
+        source: ${FSS_SECRETS_DIR:-./.secrets/local}/postgres
+        target: /run/fss/db
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./deploy/postgres/pg_hba.conf
+        target: /etc/fss/pg_hba.conf
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./deploy/postgres/bootstrap.sql
+        target: /docker-entrypoint-initdb.d/10-fss.sql
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${FSS_POSTGRES_HOST_PATH:-/srv/fss/postgres}
+        target: /var/lib/postgresql/data
+        bind: { create_host_path: false }
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'test "$$(head -n1 "$${PGDATA}/postmaster.pid")" = 1 && pg_isready -q -U postgres -d "$${POSTGRES_DB}"'
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+networks:
+  proxy: { internal: true }
+  database: { internal: true }
+  edge:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: 'false'

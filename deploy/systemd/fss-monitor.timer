@@ -1,0 +1,10 @@
+[Unit]
+Description=FSS health monitoring
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+Unit=fss-ops@monitor.service
+
+[Install]
+WantedBy=timers.target

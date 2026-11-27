@@ -1,0 +1,8 @@
+[Unit]
+Description=Notify the FSS operator about %i
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/fss/ops.env
+ExecStart=/bin/bash /opt/fss/current/scripts/alert.sh %i
+TimeoutStartSec=2min

@@ -1,0 +1,126 @@
+name: fss-local
+
+x-local-tool: &local-tool
+  image: fss-local-tools:local
+  build: ./deploy/local
+  network_mode: none
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ['no-new-privileges:true']
+  pids_limit: 32
+  logging: { driver: local }
+
+services:
+  local-init:
+    <<: *local-tool
+    user: '0:0'
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    entrypoint: ['/bin/bash', '/usr/local/bin/fss-local-init']
+    environment:
+      FSS_MIN_PASSWORD_CHARACTERS: ${FSS_MIN_PASSWORD_CHARACTERS-15}
+      FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
+    volumes:
+      - local-access:/state/access
+      - local-frontend-tls:/state/frontend
+      - local-app-tls:/state/app
+      - local-app-db-tls:/state/app-db
+      - local-postgres-tls:/state/postgres
+      - local-migrator-tls:/state/migrator
+      - local-operator-tls:/state/operator
+      - local-uploads:/state/uploads
+      - local-postgres:/state/pgdata
+      - type: bind
+        source: ./scripts/prepare-local.sh
+        target: /bootstrap/scripts/prepare-local.sh
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ./deploy/password-blocklist.dev.txt
+        target: /bootstrap/deploy/password-blocklist.dev.txt
+        read_only: true
+        bind: { create_host_path: false }
+
+  local-access:
+    <<: *local-tool
+    profiles: [local-access]
+    user: '10001:10001'
+    logging: { driver: none }
+    volumes:
+      - local-access:/run/fss/local-access:ro
+    entrypoint: ['cat']
+    command: ['/run/fss/local-access/browser-ca.crt']
+
+  local-account:
+    image: fss-operator:local
+    build: ./backend
+    read_only: true
+    user: '10001:10001'
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+    pids_limit: ${FSS_RUNTIME_PIDS_LIMIT-128}
+    mem_limit: ${FSS_APP_MEMORY_LIMIT-1g}
+    cpus: ${FSS_APP_CPUS-2}
+    logging: { driver: local }
+    networks: [database]
+    command: ['bootstrap-local']
+    environment:
+      FSS_POSTGRES_HOST: db
+      FSS_POSTGRES_PORT: '5432'
+      FSS_POSTGRES_DB: ${POSTGRES_DB:-fss}
+      FSS_POSTGRES_USER: fss_operator
+      FSS_POSTGRES_CA_FILE: /run/fss/db/ca.crt
+      FSS_POSTGRES_CERT_FILE: /run/fss/db/client.crt
+      FSS_POSTGRES_KEY_FILE: /run/fss/db/client.key
+      FSS_DB_MAX_CONNECTIONS: ${FSS_DB_MAX_CONNECTIONS-12}
+      FSS_DB_CONNECT_TIMEOUT_SECONDS: ${FSS_DB_CONNECT_TIMEOUT_SECONDS-5}
+      FSS_PASSWORD_BLOCKLIST_FILE: /run/fss/db/password-blocklist.txt
+      FSS_LOCAL_PASSWORD_FILE: /run/fss/local-access/password
+      FSS_MIN_PASSWORD_CHARACTERS: ${FSS_MIN_PASSWORD_CHARACTERS-15}
+      FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
+    volumes:
+      - local-operator-tls:/run/fss/db:ro
+      - local-access:/run/fss/local-access:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  frontend:
+    ports: !override
+      - '127.0.0.1:${FSS_HTTPS_PORT:-8443}:8443'
+    volumes:
+      - local-frontend-tls:/run/fss/frontend:ro
+
+  app:
+    environment:
+      FSS_PUBLIC_ORIGIN: ${FSS_PUBLIC_ORIGIN:-https://localhost:${FSS_HTTPS_PORT:-8443}}
+    volumes:
+      - local-app-db-tls:/run/fss/db:ro
+      - local-app-tls:/run/fss/tls:ro
+      - local-uploads:/app/uploads
+    depends_on:
+      local-account: { condition: service_completed_successfully }
+
+  migrate:
+    volumes:
+      - local-migrator-tls:/run/fss/db:ro
+
+  operator:
+    volumes:
+      - local-operator-tls:/run/fss/db:ro
+
+  db:
+    volumes:
+      - local-postgres-tls:/run/fss/db:ro
+      - local-postgres:/var/lib/postgresql/data
+    depends_on:
+      local-init: { condition: service_completed_successfully }
+
+volumes:
+  local-access:
+  local-frontend-tls:
+  local-app-tls:
+  local-app-db-tls:
+  local-postgres-tls:
+  local-migrator-tls:
+  local-operator-tls:
+  local-uploads:
+  local-postgres:

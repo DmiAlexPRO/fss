@@ -1,0 +1,39 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+.secrets/
+secrets/
+
+# Build output and dependencies
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+.eslintcache
+/release/
+/backend/fss
+/backend/fss.exe
+/backend/bin/
+
+# Runtime data
+/uploads/
+/backend/uploads/
+*.log
+
+# Test output
+test-results/
+playwright-report/
+blob-report/
+coverage/
+coverage.out
+*.coverprofile
+*.test
+*.test.exe
+
+# Editors and OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

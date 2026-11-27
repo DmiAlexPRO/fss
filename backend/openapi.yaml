@@ -1,0 +1,721 @@
+openapi: 3.1.1
+info:
+  title: File Storage Service
+  version: 1.0.0
+  description: |
+    Целевой контракт выпуска FSS 1.0.0. UI и API доступны из интернета с одного HTTPS-origin.
+    VPN для пользователей не требуется; доступ к файлам требует сессии и проверки владельца.
+    Вход выполняется по локальному логину и паролю; MFA исключена из текущего выпуска по решению владельца.
+    Все ответы API содержат Cache-Control: no-store и X-Request-ID, назначенный Nginx.
+    Ошибки API, сформированные самим прокси, также используют JSON ApiError.
+    Обрыв соединения после начала передачи может завершиться без тела ошибки.
+    Для POST и DELETE браузер передаёт Origin, а клиент добавляет X-FSS-CSRF.
+    Отсутствие или несовпадение любого из них даёт 403.
+    Каждый аутентифицированный POST и DELETE, кроме входа, также передаёт X-FSS-Session из последнего ответа Session.
+    GET /files также требует X-FSS-Session, чтобы не вернуть список нового аккаунта старой вкладке.
+    GET /session и скачивание не требуют этого заголовка. Сессию аутентифицирует cookie __Host-fss_session.
+    При изменении sessionId, ошибке session_changed или authentication_required интерфейс сбрасывает локальные
+    данные и игнорирует ответы запросов предыдущей сессии. При неизвестном результате изменения он перечитывает
+    состояние. Прокси и клиент не повторяют изменяющие запросы автоматически.
+    Пользовательская смена пароля в этом выпуске отсутствует; восстановление доступа выполняет оператор.
+    Вход, выход и отзыв сессий, способный очистить cookie, UI сериализует между вкладками через Web Locks.
+    После получения блокировки UI перепроверяет sessionId; одна только отмена обработки тела ответа
+    не предотвращает применение браузером запоздавшего Set-Cookie.
+    Поддерживаемый профиль UI — текущая и предыдущая стабильные версии настольных Chrome и Edge.
+    Перед входом интерфейс проверяет защищённый HTTPS-контекст, Web Locks, BroadcastChannel и AbortSignal.any.
+    Если проверка не проходит, интерфейс показывает требование поддерживаемого браузера и блокирует вход.
+servers:
+  - url: /api
+security:
+  - sessionCookie: []
+paths:
+  /session:
+    get:
+      operationId: getSession
+      summary: Получить идентификатор сессии, логин и действующие правила файлов
+      description: Проверяет действующую сессию без обновления lastSeenAt и продления срока бездействия.
+      responses:
+        '200': { $ref: '#/components/responses/Session' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+    post:
+      operationId: login
+      summary: Войти с локальным логином и паролем
+      description: |
+        Размер тела JSON ограничен настроенной политикой (по умолчанию 35712 байт). Лимиты входа и повторной проверки пароля общие.
+        Сервер проверяет бюджет по логину, источнику и числу параллельных проверок до Argon2id.
+        После успешной проверки сервер в одной транзакции заменяет сессию предъявленной cookie,
+        если она действительна, и создаёт новую. При превышении настроенного лимита активных сессий
+        пользователя сервер отзывает самую старую в порядке возрастания (createdAt, id).
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [login, password]
+              additionalProperties: false
+              properties:
+                login:
+                  type: string
+                  pattern: '^ *[A-Za-z0-9][A-Za-z0-9._-]{0,63} *$'
+                  description: |
+                    Вход допускает внешние ASCII-пробелы и латинские буквы в обоих регистрах.
+                    Сервер удаляет эти пробелы и переводит ASCII-буквы в нижний регистр;
+                    каноническая форма содержит от 1 до 64 символов.
+                password: { $ref: '#/components/schemas/Password' }
+      responses:
+        '200':
+          description: Создана новая серверная сессия. Клиент получает её публичный идентификатор, логин и действующие правила файлов.
+          headers:
+            Set-Cookie:
+              description: Новая cookie __Host-fss_session с Secure, HttpOnly, SameSite=Lax и Path=/
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: invalid_credentials для неизвестного логина, неверного пароля и отключённой записи
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '413': { $ref: '#/components/responses/LimitExceeded' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+    delete:
+      operationId: logout
+      summary: Отозвать текущую сессию
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/SessionHeader'
+      responses:
+        '204':
+          description: Сессия отозвана. Тело ответа пустое.
+          headers:
+            Set-Cookie:
+              description: Очистка __Host-fss_session с Max-Age=0, Secure, HttpOnly, SameSite=Lax и Path=/, без Domain.
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+  /sessions/query:
+    post:
+      operationId: listSessions
+      summary: Получить свои активные сессии после повторной проверки пароля
+      description: |
+        Размер тела JSON ограничен настроенной политикой (по умолчанию 35712 байт). Сервер применяет общий со входом бюджет
+        до Argon2id. После проверки текущего пароля сервер повторно проверяет сессию и версию
+        учётных данных под блокировкой пользователя. Проверка пароля не продлевает срок сессии
+        и не меняет её токен.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              additionalProperties: false
+              properties:
+                password: { $ref: '#/components/schemas/Password' }
+      responses:
+        '200':
+          description: Активные сессии владельца без токенов, хешей, IP-адресов и User-Agent.
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                maxItems: 100
+                items: { $ref: '#/components/schemas/SessionSummary' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionAuthorizationFailed' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '413': { $ref: '#/components/responses/LimitExceeded' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+  /sessions:
+    delete:
+      operationId: revokeSessions
+      summary: Отозвать свои сессии после повторной проверки пароля
+      description: |
+        Размер тела JSON ограничен настроенной политикой (по умолчанию 35712 байт). Сервер применяет общий со входом бюджет
+        до Argon2id. После проверки текущего пароля сервер повторно проверяет сессию и версию
+        учётных данных под блокировкой пользователя. Проверка пароля не продлевает срок сессии
+        и не меняет её токен.
+        scope all атомарно отзывает все активные сессии владельца на момент фиксации транзакции.
+        При scope selected сервер проверяет владельца для каждого корректного ID. Чужой, отсутствующий,
+        истёкший и отозванный ID дают одинаковый not_found. Остальные сессии владельца из списка отзываются.
+        Некорректное тело или неверный формат любого ID отклоняют запрос целиком с 400.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [password, scope]
+                  additionalProperties: false
+                  properties:
+                    password: { $ref: '#/components/schemas/Password' }
+                    scope: { type: string, const: all }
+                - type: object
+                  required: [password, scope, sessionIds]
+                  additionalProperties: false
+                  properties:
+                    password: { $ref: '#/components/schemas/Password' }
+                    scope: { type: string, const: selected }
+                    sessionIds:
+                      type: array
+                      minItems: 1
+                      maxItems: 100
+                      uniqueItems: true
+                      items: { $ref: '#/components/schemas/SessionId' }
+      responses:
+        '200':
+          description: |
+            Подтверждённый результат отзыва. При scope selected каждый переданный ID присутствует
+            либо в revokedIds, либо в errors. При scope all errors пуст и currentSessionRevoked равен true.
+          headers:
+            Set-Cookie:
+              description: При currentSessionRevoked=true очищает __Host-fss_session с Max-Age=0, Secure, HttpOnly, SameSite=Lax и Path=/, без Domain.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionRevocationResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/SessionAuthorizationFailed' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '413': { $ref: '#/components/responses/LimitExceeded' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+  /storage:
+    get:
+      operationId: getStorageUsage
+      summary: Получить заполнение личного хранилища и действующую квоту
+      description: |
+        Сервер считает использование по тем же записям, что и при проверке квоты: опубликованным,
+        незавершённым и удаляемым до освобождения байтов. Это не сумма видимого списка файлов.
+        Возвращаются только данные владельца действующей сессии. Запрос не продлевает время
+        бездействия сессии; ответ имеет Cache-Control: no-store. После снижения квоты использование
+        может превышать новый лимит; существующие файлы не удаляются автоматически.
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      responses:
+        '200':
+          description: Текущий снимок использования личной квоты
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageUsage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+  /files:
+    get:
+      operationId: listFiles
+      summary: Получить все опубликованные файлы владельца
+      parameters:
+        - $ref: '#/components/parameters/SessionHeader'
+      responses:
+        '200':
+          description: |
+            Сортировка по uploadDate и затем id по убыванию. Пустой список передаётся как [].
+            Число записей ограничено квотой владельца Session.filePolicy.quotaFiles.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+    post:
+      operationId: uploadFiles
+      summary: Загрузить одну партию файлов
+      description: |
+        Партия публикуется целиком после проверок прав доступа, имён, лимитов и квот.
+        Действующие лимиты доступны в Session.filePolicy.
+        Принимаются любые типы файлов, включая файлы без расширения и произвольные бинарные данные.
+        Содержимое хранится без изменения, распаковки и структурного разбора; MIME части не считается доверенным.
+        Если ответ потерян, клиент обновляет список. Повторный POST создаёт новую партию.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/SessionHeader'
+        - name: X-FSS-Filename-Encoding
+          in: header
+          description: |
+            Если заголовок отсутствует, filename содержит буквальное исходное имя.
+            Значение percent-utf8 означает percent-кодирование UTF-8 как в encodeURIComponent.
+            Сервер декодирует один раз и проверяет исходное имя и его длину в байтах.
+          schema: { type: string, enum: [percent-utf8] }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files]
+              additionalProperties: false
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  description: Каждая часть имеет имя files и имя файла в filename в кодировании, указанном заголовком.
+                  items: { type: string, format: binary }
+      responses:
+        '201':
+          description: |
+            Все файлы опубликованы одной транзакцией. Метаданные следуют в порядке загрузки.
+            У каждого нового файла antivirusStatus равен not_scanned.
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                items:
+                  allOf:
+                    - $ref: '#/components/schemas/FileMeta'
+                    - type: object
+                      properties:
+                        antivirusStatus: { type: string, enum: [not_scanned] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '409':
+          description: |
+            quota_exceeded — превышена квота владельца по байтам или числу файлов.
+            session_changed — cookie указывает на другую действующую сессию. Партия не принята.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+        '413': { $ref: '#/components/responses/LimitExceeded' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+    delete:
+      operationId: deleteFiles
+      summary: Удалить выбранные файлы владельца
+      description: Число ID ограничено Session.filePolicy.maxDeleteIds; предел JSON рассчитывается из этого лимита, не менее 8 КиБ.
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+        - $ref: '#/components/parameters/CsrfHeader'
+        - $ref: '#/components/parameters/SessionHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items: { $ref: '#/components/schemas/FileId' }
+            example: [12, 18]
+      responses:
+        '200':
+          description: |
+            Все ID распределены между deletedIds и errors. Удалённые файлы уже скрыты.
+            Для чужого, отсутствующего и ранее удалённого файла код одинаковый.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeleteResult' }
+              example: { deletedIds: [12], errors: [{ id: 18, code: not_found }] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/CsrfRejected' }
+        '409': { $ref: '#/components/responses/SessionChanged' }
+        '413': { $ref: '#/components/responses/LimitExceeded' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+  /files/{id}/download:
+    get:
+      operationId: downloadFile
+      summary: Скачать опубликованный файл владельца
+      description: |
+        При успешном скачивании GET возвращает полный файл с HTTP 200, в том числе при наличии
+        Range или условных заголовков If-Match, If-None-Match, If-Modified-Since,
+        If-Unmodified-Since и If-Range. Докачка и ответы 206/304 не используются.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/FileId' }
+      responses:
+        '200':
+          description: |
+            Исходные байты как вложение с Content-Type application/octet-stream для любого типа файла.
+            Владелец может скачать опубликованный файл с любым значением antivirusStatus.
+          headers:
+            Content-Disposition:
+              description: attachment с безопасным filename и кодированным UTF-8 filename*
+              schema: { type: string }
+            Content-Length:
+              description: Число исходных байтов
+              schema: { type: integer, minimum: 0 }
+            X-Content-Type-Options:
+              schema: { type: string, const: nosniff }
+          content:
+            application/octet-stream: {}
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404':
+          description: not_found — файл отсутствует, недоступен владельцу, скрыт или отсутствует на томе
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ApiError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '502': { $ref: '#/components/responses/GatewayFailure' }
+        '503': { $ref: '#/components/responses/TemporarilyUnavailable' }
+        '504': { $ref: '#/components/responses/GatewayTimeout' }
+        default: { $ref: '#/components/responses/ServiceError' }
+    head:
+      operationId: rejectDownloadHead
+      summary: Метод HEAD на маршруте скачивания
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/FileId' }
+      responses:
+        '405':
+          description: Метод HEAD отклоняется без тела ответа.
+          headers:
+            Allow:
+              schema: { type: string, const: GET }
+components:
+  securitySchemes:
+    sessionCookie: { type: apiKey, in: cookie, name: __Host-fss_session }
+  parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: HTTPS-origin интерфейса. В браузере устанавливается автоматически.
+      schema: { type: string }
+    CsrfHeader:
+      name: X-FSS-CSRF
+      in: header
+      required: true
+      schema: { type: string, const: '1' }
+    SessionHeader:
+      name: X-FSS-Session
+      in: header
+      required: true
+      description: |
+        sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+        значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+        409 session_changed. Недействительная cookie даёт 401 authentication_required.
+      schema: { $ref: '#/components/schemas/SessionId' }
+  schemas:
+    Password:
+      type: string
+      format: password
+      writeOnly: true
+      minLength: 1
+      maxLength: 4096
+      description: Проверяется в переданном виде, с сохранением регистра, пробелов и Unicode. Действующий максимум задаётся FSS_MAX_PASSWORD_CHARACTERS (по умолчанию 1024); верхняя граница протокола — 4096.
+    SessionId:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      description: Публичный случайный идентификатор для управления сессией, независимый от токена cookie. Аутентификация выполняется только по cookie.
+    Session:
+      type: object
+      required: [sessionId, login, filePolicy]
+      properties:
+        sessionId: { $ref: '#/components/schemas/SessionId' }
+        login: { type: string }
+        filePolicy: { $ref: '#/components/schemas/FilePolicy' }
+    SessionSummary:
+      type: object
+      required: [id, current, createdAt, lastSeenAt, expiresAt]
+      additionalProperties: false
+      properties:
+        id: { $ref: '#/components/schemas/SessionId' }
+        current: { type: boolean, description: Сессия предъявленной cookie }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt:
+          type: string
+          format: date-time
+          description: |
+            Время создания сессии или последнего допуска к пользовательской файловой операции.
+            Обновляется по времени БД только для действующей сессии после проверок допуска
+            к списку, загрузке, скачиванию или удалению. Ошибка после допуска, например отклонение
+            содержимого загрузки, может завершить операцию неуспешно при уже обновлённой активности.
+            GET /api/session, GET /api/storage и повторная проверка пароля при управлении сессиями активность не обновляют.
+        expiresAt:
+          {
+            type: string,
+            format: date-time,
+            description: Абсолютное истечение; бездействие может завершить сессию раньше,
+          }
+    SessionRevocationResult:
+      type: object
+      required: [revokedIds, errors, currentSessionRevoked]
+      properties:
+        revokedIds:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/SessionId' }
+        errors:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            required: [id, code]
+            properties:
+              id: { $ref: '#/components/schemas/SessionId' }
+              code: { type: string, const: not_found }
+        currentSessionRevoked: { type: boolean }
+    StorageUsage:
+      type: object
+      additionalProperties: false
+      required: [usedBytes, usedFiles, quotaBytes, quotaFiles]
+      properties:
+        usedBytes:
+          {
+            type: integer,
+            minimum: 0,
+            maximum: 9007199254740991,
+            description: Занятые и зарезервированные байты владельца,
+          }
+        usedFiles:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Файлы владельца, учитываемые в квоте
+        quotaBytes: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        quotaFiles: { type: integer, minimum: 1, maximum: 9007199254740991 }
+    FilePolicy:
+      type: object
+      description: Действующие лимиты сервера и режим антивируса. Типы и расширения файлов не ограничиваются.
+      required:
+        - antivirusMode
+        - maxFileBytes
+        - maxBatchBytes
+        - maxUploadFiles
+        - maxDeleteIds
+        - quotaBytes
+        - quotaFiles
+        - maxFilenameBytes
+        - uploadTimeoutSeconds
+        - requestTimeoutSeconds
+      properties:
+        antivirusMode:
+          type: string
+          enum: [disabled]
+          description: Антивирусная проверка новых загрузок отключена.
+        maxFileBytes: { type: integer, minimum: 1 }
+        maxBatchBytes:
+          { type: integer, minimum: 1, description: Сумма размеров файлов без заголовков multipart }
+        maxUploadFiles: { type: integer, minimum: 1 }
+        maxDeleteIds: { type: integer, minimum: 1 }
+        quotaBytes: { type: integer, minimum: 1 }
+        quotaFiles: { type: integer, minimum: 1 }
+        maxFilenameBytes:
+          { type: integer, minimum: 1, description: Максимальная длина имени файла в байтах UTF-8 }
+        uploadTimeoutSeconds:
+          {
+            type: integer,
+            minimum: 1,
+            description: Общий серверный срок загрузки партии в секундах,
+          }
+        requestTimeoutSeconds:
+          { type: integer, minimum: 1, description: Серверный срок короткого запроса в секундах }
+      example:
+        antivirusMode: disabled
+        maxFileBytes: 26214400
+        maxBatchBytes: 104857600
+        maxUploadFiles: 10
+        maxDeleteIds: 100
+        quotaBytes: 2147483648
+        quotaFiles: 1000
+        maxFilenameBytes: 255
+        uploadTimeoutSeconds: 300
+        requestTimeoutSeconds: 15
+    FileId:
+      type: integer
+      minimum: 1
+      maximum: 9007199254740991
+    FileMeta:
+      type: object
+      required: [id, fileName, fileSize, uploadDate, mimeType, antivirusStatus]
+      properties:
+        id: { $ref: '#/components/schemas/FileId' }
+        fileName: { type: string }
+        fileSize:
+          { type: integer, minimum: 0, maximum: 9007199254740991, description: Размер в байтах }
+        uploadDate: { type: string, format: date-time, description: Время публикации в UTC }
+        mimeType:
+          {
+            type: string,
+            description: Информационная оценка по начальным байтам; не подтверждает формат или безопасность файла и не определяет Content-Type скачивания,
+          }
+        antivirusStatus:
+          type: string
+          enum: [clean, not_scanned]
+          description: |
+            clean означает, что при публикации файла антивирус завершил проверку и не обнаружил угроз.
+            not_scanned означает, что файл опубликован без антивирусной проверки.
+      example:
+        id: 12
+        fileName: document.pdf
+        fileSize: 204800
+        uploadDate: '2023-10-27T10:30:00Z'
+        mimeType: application/pdf
+        antivirusStatus: not_scanned
+    FileList:
+      type: array
+      items: { $ref: '#/components/schemas/FileMeta' }
+    DeleteResult:
+      type: object
+      required: [deletedIds, errors]
+      properties:
+        deletedIds:
+          type: array
+          items: { $ref: '#/components/schemas/FileId' }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [id, code]
+            properties:
+              id: { $ref: '#/components/schemas/FileId' }
+              code: { type: string, const: not_found }
+    ApiError:
+      type: object
+      required: [code, message, requestId]
+      properties:
+        code: { type: string, description: Стабильный машинный код для клиента }
+        message: { type: string, description: Безопасное для отображения пояснение }
+        requestId: { type: string, description: Совпадает с X-Request-ID для поиска в аудите }
+        retryAfterSeconds: { type: integer, minimum: 1, description: Для 429 повторяет задержку в секундах из Retry-After }
+      example: { code: invalid_filename, message: Недопустимое имя файла, requestId: req-123 }
+  responses:
+    Session:
+      description: Действующая сессия
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Session' }
+    BadRequest:
+      description: invalid_request для некорректного тела, ID или X-FSS-Session, invalid_filename для недопустимого имени файла
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    Unauthorized:
+      description: authentication_required — сессия отсутствует, истекла или отозвана
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    SessionAuthorizationFailed:
+      description: |
+        authentication_required — сессия отсутствует, истекла или отозвана, в том числе после
+        сброса пароля или отключения записи. reauthentication_failed — неверный текущий пароль.
+        При reauthentication_failed действующая сессия сохраняется, а интерфейс показывает ошибку пароля.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    SessionChanged:
+      description: session_changed — X-FSS-Session и cookie относятся к разным сессиям. Операция не выполнена.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    CsrfRejected:
+      description: csrf_rejected — отклонена проверка источника запроса
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    LimitExceeded:
+      description: limit_exceeded — превышен предел тела, размера файла или числа элементов партии
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    UnsupportedMediaType:
+      description: unsupported_media_type — неверный Content-Type HTTP-запроса; типы загружаемых файлов не ограничиваются
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    RateLimited:
+      description: |
+        rate_limited — исчерпан общий бюджет входа и повторной проверки пароля до вычисления Argon2id
+        или достигнут предел параллельных файловых операций.
+      headers:
+        Retry-After:
+          description: Через сколько секунд можно повторить операцию
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    GatewayFailure:
+      description: upstream_unavailable — прокси потерял соединение с Go или не смог его установить. Результат изменяющего запроса может быть неизвестен.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    TemporarilyUnavailable:
+      description: |
+        service_unavailable — зависимость временно недоступна. При загрузке возможен storage_unavailable.
+        Для изменяющего запроса operation_outcome_unknown означает, что подтверждение commit потеряно
+        и повторная проверка результата через БД пока невозможна. Клиент обновляет
+        сессию или список файлов без автоматического повтора операции.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    GatewayTimeout:
+      description: gateway_timeout — прокси не дождался ответа Go. Клиент обновляет состояние перед новым изменением.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+    ServiceError:
+      description: Ошибка сервиса. При внутреннем сбое код internal_error, при недоступности БД — service_unavailable и HTTP 503.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }

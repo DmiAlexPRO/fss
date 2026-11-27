@@ -1,0 +1,10 @@
+[Unit]
+Description=Clean up expired FSS authentication state and audit history
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=fss-ops@maintenance.service
+
+[Install]
+WantedBy=timers.target

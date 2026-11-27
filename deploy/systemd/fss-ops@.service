@@ -1,0 +1,12 @@
+[Unit]
+Description=FSS operation %i
+Requires=docker.service
+After=docker.service network-online.target
+OnFailure=fss-alert@%N.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/fss/current
+EnvironmentFile=/etc/fss/ops.env
+ExecStart=/bin/bash /opt/fss/current/scripts/ops.sh %i
+TimeoutStartSec=4h

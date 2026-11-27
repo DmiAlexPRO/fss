@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily FSS backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+Unit=fss-ops@backup.service
+
+[Install]
+WantedBy=timers.target
