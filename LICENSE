@@ -1,0 +1,74 @@
+Copyright (c) 2026 Дмитрий Прохоров. Все права защищены. All rights reserved.
+
+ЛИЦЕНЗИЯ НА ОЗНАКОМЛЕНИЕ
+
+1. Настоящий репозиторий, включая исходный код, тесты, конфигурацию,
+   документацию и любые их части (далее — «Программа»), является объектом
+   авторского права. Исключительное право на Программу принадлежит автору.
+
+2. Программа предоставляется исключительно для ознакомления: просмотра
+   и чтения исходного кода, а также его запуска на собственном оборудовании
+   проверяющего в объёме, необходимом для оценки Программы как тестового
+   задания автора.
+
+3. Без предварительного письменного разрешения автора запрещается:
+   а) использовать Программу или её части в коммерческих целях, в том числе
+      в продуктах, услугах, внутренних системах организаций и при оказании
+      услуг третьим лицам;
+   б) копировать, воспроизводить, распространять, публиковать,
+      сублицензировать, продавать или иным образом передавать Программу
+      или её части третьим лицам;
+   в) изменять Программу, создавать на её основе производные произведения
+      и включать её части в другие программы;
+   г) использовать Программу или её части для обучения, настройки или оценки
+      систем машинного обучения;
+   д) любое иное использование, прямо не разрешённое пунктом 2.
+
+4. Получение доступа к Программе не означает передачу исключительного права
+   или предоставление лицензии в объёме большем, чем указано в пункте 2.
+   Право на ознакомление прекращается автоматически при нарушении любого
+   из условий настоящей лицензии, а также по требованию автора; в этом случае
+   все копии Программы подлежат удалению.
+
+5. ПРОГРАММА ПРЕДОСТАВЛЯЕТСЯ «КАК ЕСТЬ», БЕЗ КАКИХ-ЛИБО ГАРАНТИЙ. АВТОР
+   НЕ НЕСЁТ ОТВЕТСТВЕННОСТИ ЗА ЛЮБЫЕ УБЫТКИ, ВОЗНИКШИЕ В СВЯЗИ С ПРОГРАММОЙ.
+
+6. К настоящей лицензии применяется право Российской Федерации
+   (часть четвёртая Гражданского кодекса РФ).
+
+По вопросам иного использования обращайтесь к автору.
+
+-------------------------------------------------------------------------------
+
+EVALUATION-ONLY LICENSE
+
+1. This repository, including its source code, tests, configuration,
+   documentation and any portion thereof (the "Software"), is protected by
+   copyright. All exclusive rights in the Software belong to the author.
+
+2. The Software is made available solely for evaluation: viewing and reading
+   the source code and running it on the reviewer's own hardware to the extent
+   necessary to assess the Software as the author's test assignment.
+
+3. Without the author's prior written permission, you may not:
+   a) use the Software or any portion of it for any commercial purpose,
+      including in products, services, internal systems of organizations,
+      or in providing services to third parties;
+   b) copy, reproduce, distribute, publish, sublicense, sell or otherwise
+      transfer the Software or any portion of it to third parties;
+   c) modify the Software, create derivative works based on it, or
+      incorporate any portion of it into other software;
+   d) use the Software or any portion of it to train, tune or evaluate
+      machine learning systems;
+   e) make any other use not expressly permitted by Section 2.
+
+4. Access to the Software does not transfer any exclusive right or grant any
+   license beyond Section 2. The permission granted in Section 2 terminates
+   automatically upon any breach of this license or upon the author's request,
+   in which case all copies of the Software must be deleted.
+
+5. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. THE AUTHOR
+   SHALL NOT BE LIABLE FOR ANY DAMAGES ARISING IN CONNECTION WITH THE SOFTWARE.
+
+6. This license is governed by the laws of the Russian Federation.
+   In case of discrepancy, the Russian version prevails.
