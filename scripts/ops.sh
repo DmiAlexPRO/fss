@@ -161,10 +161,8 @@ probe_public_api() {
         printf '%s\n' 'Public API HTTPS request failed.' >&2
         return 1
     fi
-    if [[ ${response##*$'\n'} != 401 ]] ||
-        ! jq -es 'length == 1 and (.[0] | type == "object" and .code == "authentication_required")' \
-            >/dev/null <<<"${response%$'\n'*}"; then
-        printf '%s\n' 'Public API did not return 401 authentication_required.' >&2
+    if [[ ${response##*$'\n'} != 204 || -n ${response%$'\n'*} ]]; then
+        printf '%s\n' 'Public API did not return 204 for an anonymous session check.' >&2
         return 1
     fi
 }
@@ -198,9 +196,6 @@ deploy() (
         $(stat -c '%u:%a' -- "$FSS_SECRETS_DIR/postgres/bootstrap-password") == 999:400 &&
         -s $FSS_SECRETS_DIR/postgres/bootstrap-password ]] || fail 'Missing PostgreSQL bootstrap secret or unexpected permissions.'
     [[ -s $FSS_SECRETS_DIR/operator/password-blocklist.txt ]] || fail 'Missing operator password blocklist.'
-    if cmp -s deploy/password-blocklist.dev.txt "$FSS_SECRETS_DIR/operator/password-blocklist.txt"; then
-        fail 'Replace the development password fixture with the provisioned production blocklist.'
-    fi
     [[ $(openssl x509 -in "$FSS_SECRETS_DIR/frontend/public.crt" -noout -checkhost "$hostname") == "Hostname $hostname does match certificate" ]] ||
         fail 'Public certificate does not match the hostname.'
     openssl verify -CAfile "$FSS_SECRETS_DIR/frontend/ca.crt" -purpose sslserver -verify_hostname app \

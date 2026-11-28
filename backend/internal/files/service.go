@@ -40,11 +40,13 @@ type Options struct {
 type Service struct {
 	Options
 	mu                         sync.Mutex
-	active                     map[string]bool
+	active                     map[string]int
+	appending                  map[int64]bool
 	uploads                    map[int64]int
 	downloads                  map[int64]int
 	openDownloads              map[int64]int
 	uploadCount, downloadCount int
+	wake                       chan struct{}
 	cancel                     context.CancelFunc
 	done                       chan struct{}
 	cleanupMu                  sync.Mutex
@@ -78,20 +80,26 @@ func New(o Options) (*Service, error) {
 
 	return &Service{
 		Options:       o,
-		active:        map[string]bool{},
+		active:        map[string]int{},
+		appending:     map[int64]bool{},
 		uploads:       map[int64]int{},
 		downloads:     map[int64]int{},
 		openDownloads: map[int64]int{},
 		done:          make(chan struct{}),
+		wake:          make(chan struct{}, 1),
 	}, nil
 }
 
 func (s *Service) Register(r chi.Router) {
 	r.Get("/api/files", s.list)
-	r.Post("/api/files", s.upload)
 	r.Delete("/api/files", s.delete)
 	r.Get("/api/files/{id}/download", s.download)
 	r.Get("/api/storage", s.usage)
+	r.Get("/api/uploads", s.listUploads)
+	r.Post("/api/uploads", s.createUpload)
+	r.Get("/api/uploads/{id}", s.getUpload)
+	r.Patch("/api/uploads/{id}", s.appendUpload)
+	r.Delete("/api/uploads/{id}", s.cancelUpload)
 }
 
 func (s *Service) Close() {
@@ -170,9 +178,9 @@ func (s *Service) writeError(w http.ResponseWriter, r *http.Request, err error) 
 	case errors.Is(err, auth.ErrUnauthorized):
 		status, code, message = http.StatusUnauthorized, "authentication_required", "Войдите в систему"
 	case errors.Is(err, errQuota):
-		status, code, message = http.StatusConflict, "quota_exceeded", "Недостаточно места в личном хранилище"
+		status, code, message = http.StatusConflict, "quota_exceeded", "Загрузка невозможна: для файлов не хватит места в хранилище"
 	case errors.Is(err, errLimit):
-		status, code, message = http.StatusRequestEntityTooLarge, "limit_exceeded", "Превышен лимит загрузки"
+		status, code, message = http.StatusRequestEntityTooLarge, "limit_exceeded", "Загрузка невозможна: превышен допустимый размер или количество файлов"
 	case errors.Is(err, ErrFormat):
 		status, code, message = http.StatusUnsupportedMediaType, "unsupported_media_type", "Тип содержимого запроса не поддерживается"
 	case errors.Is(err, storage.ErrSpace), errors.Is(err, storage.ErrOwnership):
@@ -215,6 +223,13 @@ func audit(ctx context.Context, db auditExecutor, p auth.Principal, requestID, o
 }
 
 const metaColumns = "id,original_file_name,file_size,upload_date,mime_type,antivirus_status"
+
+func scanFile(row pgx.Row, extra ...any) (FileMeta, error) {
+	var f FileMeta
+	err := row.Scan(append([]any{&f.ID, &f.FileName, &f.FileSize, &f.UploadDate, &f.MIMEType, &f.AntivirusStatus}, extra...)...)
+	f.UploadDate = f.UploadDate.UTC()
+	return f, err
+}
 
 func scanMeta(rows pgx.Rows) ([]FileMeta, error) {
 	result := []FileMeta{}
@@ -262,10 +277,12 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 }
 
 type storageUsage struct {
-	UsedBytes  int64 `json:"usedBytes"`
-	UsedFiles  int64 `json:"usedFiles"`
-	QuotaBytes int64 `json:"quotaBytes"`
-	QuotaFiles int   `json:"quotaFiles"`
+	UsedBytes      int64 `json:"usedBytes"`
+	UsedFiles      int64 `json:"usedFiles"`
+	ReleasingBytes int64 `json:"releasingBytes"`
+	ReleasingFiles int64 `json:"releasingFiles"`
+	QuotaBytes     int64 `json:"quotaBytes"`
+	QuotaFiles     int   `json:"quotaFiles"`
 }
 
 const quotaRows = " FROM fss.file_metadata WHERE owner_id=$1 AND disk_stage<>'bytes_removed'"
@@ -284,70 +301,15 @@ func (s *Service) usage(w http.ResponseWriter, r *http.Request) {
 	result := storageUsage{QuotaBytes: s.Policy.QuotaBytes, QuotaFiles: s.Policy.QuotaFiles}
 
 	err := s.transaction(ctx, p, false, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, "SELECT "+quotaBytes+",count(*)"+quotaRows, p.UserID).
-			Scan(&result.UsedBytes, &result.UsedFiles)
+		return tx.QueryRow(ctx, "SELECT "+quotaBytes+",count(*),"+
+			"COALESCE(sum(reserved_bytes) FILTER (WHERE state='deleting'),0),count(*) FILTER (WHERE state='deleting')"+quotaRows,
+			p.UserID).Scan(&result.UsedBytes, &result.UsedFiles, &result.ReleasingBytes, &result.ReleasingFiles)
 	})
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
-}
-
-func (s *Service) reserveObject(ctx context.Context, p auth.Principal, batch, name string) (object, error) {
-	obj := object{
-		Key:   storage.RandomKey(),
-		Token: storage.RandomKey(),
-		Owner: p.UserID,
-		Stage: "reserved",
-	}
-
-	err := s.transaction(ctx, p, false, func(tx pgx.Tx) error {
-		var count int64
-		if err := tx.QueryRow(ctx, "SELECT count(*)"+quotaRows, p.UserID).Scan(&count); err != nil {
-			return err
-		}
-		if count >= int64(s.Policy.QuotaFiles) {
-			return errQuota
-		}
-
-		return tx.QueryRow(
-			ctx,
-			"INSERT INTO fss.file_metadata(owner_id,batch_id,original_file_name,stored_file_name,ownership_token,state,disk_stage,operation_request_id)"+
-				" VALUES($1,$2,$3,$4,$5,'pending','reserved',NULLIF($6,''))"+
-				" RETURNING id",
-			p.UserID,
-			batch,
-			name,
-			obj.Key,
-			obj.Token,
-			httpapi.RequestID(ctx),
-		).Scan(&obj.ID)
-	})
-	return obj, err
-}
-
-func (s *Service) reserveBytes(ctx context.Context, p auth.Principal, id, bytes int64) error {
-	return s.transaction(ctx, p, false, func(tx pgx.Tx) error {
-		var used int64
-		if err := tx.QueryRow(ctx, "SELECT "+quotaBytes+quotaRows, p.UserID).Scan(&used); err != nil {
-			return err
-		}
-		if bytes > s.Policy.QuotaBytes-used {
-			return errQuota
-		}
-
-		tag, err := tx.Exec(
-			ctx,
-			"UPDATE fss.file_metadata SET reserved_bytes=reserved_bytes+$1"+
-				" WHERE id=$2 AND owner_id=$3 AND state='pending' AND disk_stage='owned'",
-			bytes, id, p.UserID,
-		)
-		if err == nil && tag.RowsAffected() != 1 {
-			return storage.ErrOwnership
-		}
-		return err
-	})
 }
 
 func (s *Service) publicationOutcome(owner int64, batch string) (bool, error) {
@@ -373,15 +335,17 @@ func (s *Service) publicationOutcome(owner int64, batch string) (bool, error) {
 	return published, err
 }
 
+const staleUpload = "(received_bytes IS NULL OR disk_stage='reserved' OR upload_expires_at<=statement_timestamp())"
+
 func abandonPending(ctx context.Context, db auditExecutor, batch *string) error {
 	_, err := db.Exec(ctx, `WITH hidden AS (
 		UPDATE fss.file_metadata SET state='deleting'
-		WHERE state='pending' AND ($1::uuid IS NULL OR batch_id=$1)
-		RETURNING owner_id,batch_id,operation_request_id
+		WHERE state='pending' AND (batch_id=$1 OR ($1::uuid IS NULL AND `+staleUpload+`))
+		RETURNING owner_id,batch_id,operation_request_id,upload_expires_at<=statement_timestamp() AS expired
 	)
 	INSERT INTO fss.audit_events(request_id,user_id,operation,result,batch_id,details)
 	SELECT DISTINCT COALESCE(operation_request_id,''),owner_id,'upload','interrupted',batch_id,
-		jsonb_build_object('reason','interrupted_upload')
+		jsonb_build_object('reason',CASE WHEN expired THEN 'expired' ELSE 'interrupted_upload' END)
 	FROM hidden WHERE NOT EXISTS (
 		SELECT FROM fss.audit_events WHERE audit_events.batch_id=hidden.batch_id
 		AND operation='upload' AND result IN ('rejected','outcome_unknown','interrupted')
@@ -428,18 +392,37 @@ func (s *Service) Recover(ctx context.Context) error {
 			case <-background.Done():
 				return
 			case <-ticker.C:
-				cleanCtx, c := context.WithTimeout(background, 30*time.Second)
-				if err := s.reconcile(cleanCtx); err != nil {
-					s.Logger.Error("file cleanup deferred", "error", cleanupCause(err))
-				}
-				c()
+			case <-s.wake:
 			}
+			cleanCtx, c := context.WithTimeout(background, 30*time.Second)
+			err := s.reconcile(cleanCtx)
+			for err == nil && s.cleanupUnfinished() {
+				err = s.cleanup(cleanCtx)
+			}
+			if err != nil {
+				s.Logger.Error("file cleanup deferred", "error", cleanupCause(err))
+			}
+			c()
 		}
 	}()
 	return nil
 }
 
-const pendingBatches = "SELECT DISTINCT batch_id,owner_id,COALESCE(operation_request_id,'') FROM fss.file_metadata WHERE state='pending'"
+func (s *Service) wakeCleanup() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) cleanupUnfinished() bool {
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	return s.cleanupThrough != 0
+}
+
+const pendingBatches = "SELECT DISTINCT batch_id,owner_id,COALESCE(operation_request_id,'') FROM fss.file_metadata" +
+	" WHERE state='pending' AND " + staleUpload
 const cleanupBatch = "SELECT id,stored_file_name,ownership_token,disk_stage,owner_id,batch_id,COALESCE(operation_request_id,'') FROM fss.file_metadata" +
 	" WHERE state='deleting' AND id>$1 AND id<=$2 ORDER BY id LIMIT 100"
 
@@ -470,7 +453,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 
 	for _, b := range pending {
 		s.mu.Lock()
-		active := s.active[b.id]
+		active := s.active[b.id] > 0
 		s.mu.Unlock()
 		if !active {
 			s.abandon(ctx, b.id, b.owner, b.requestID)
@@ -517,9 +500,9 @@ func (s *Service) cleanup(ctx context.Context) error {
 	for _, o := range objects {
 		s.cleanupAfter = o.ID
 		s.mu.Lock()
-		hasDownloads := s.openDownloads[o.ID] > 0
+		busy := s.openDownloads[o.ID] > 0 || s.appending[o.ID]
 		s.mu.Unlock()
-		if hasDownloads {
+		if busy {
 			continue
 		}
 

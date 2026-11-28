@@ -30,17 +30,17 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type crashpointMetadataTracer struct{}
+type crashpointMetadataTracer struct{ prefix, signal string }
 
-type pauseCreatedResponse struct {
+type pausePublishedResponse struct {
 	http.ResponseWriter
 	ctx context.Context
 }
 
-func (w pauseCreatedResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w pausePublishedResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w pauseCreatedResponse) WriteHeader(status int) {
-	if status == http.StatusCreated {
+func (w pausePublishedResponse) WriteHeader(status int) {
+	if status == http.StatusOK {
 		if _, err := fmt.Fprintln(os.Stdout, "publication committed"); err != nil {
 			panic(err)
 		}
@@ -50,9 +50,9 @@ func (w pauseCreatedResponse) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (crashpointMetadataTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(data.SQL, "UPDATE fss.file_metadata SET file_size=") {
-		if _, err := fmt.Fprintln(os.Stdout, "metadata finalization reached"); err != nil {
+func (tracer crashpointMetadataTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(data.SQL, tracer.prefix) {
+		if _, err := fmt.Fprintln(os.Stdout, tracer.signal); err != nil {
 			panic(err)
 		}
 		<-ctx.Done()
@@ -80,8 +80,11 @@ func TestFileCrashpointChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode == "synced" {
-		cfg.ConnConfig.Tracer = crashpointMetadataTracer{}
+	switch mode {
+	case "progress":
+		cfg.ConnConfig.Tracer = crashpointMetadataTracer{"UPDATE fss.file_metadata SET received_bytes=", "progress commit reached"}
+	case "publish":
+		cfg.ConnConfig.Tracer = crashpointMetadataTracer{"UPDATE fss.file_metadata SET state='ready'", "publication reached"}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -115,11 +118,11 @@ func TestFileCrashpointChild(t *testing.T) {
 		if err := service.cleanup(ctx); err != nil {
 			t.Fatal(err)
 		}
-	case "stream", "synced", "published":
+	case "stream", "progress", "publish", "published":
 		handler := fileTestHandler(service)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if mode == "published" {
-				w = pauseCreatedResponse{ResponseWriter: w, ctx: r.Context()}
+			if mode == "published" && r.Method == http.MethodPatch {
+				w = pausePublishedResponse{ResponseWriter: w, ctx: r.Context()}
 			}
 			handler.ServeHTTP(w, r)
 		}))
@@ -233,6 +236,44 @@ func openFileCrashpointStore(t *testing.T, ctx context.Context, options Options,
 	return service
 }
 
+func crashpointCreate(t *testing.T, ctx context.Context, addr string, principal auth.Principal, token, name string, size int) Upload {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"fileName": name, "fileSize": size, "fingerprint": fileTestFingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := fileTestRequest(ctx, principal, token, "POST", "http://"+addr+"/api/uploads", "application/json", bytes.NewReader(body))
+	req.RequestURI = ""
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	var upload Upload
+	if err := json.NewDecoder(response.Body).Decode(&upload); err != nil || response.StatusCode != http.StatusCreated {
+		t.Fatalf("create upload through crashpoint child: %d %v", response.StatusCode, err)
+	}
+	return upload
+}
+
+func crashpointAppend(t *testing.T, ctx context.Context, addr string, principal auth.Principal, token string, id int64, content string) net.Conn {
+	t.Helper()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := fileTestAppendRequest(ctx, principal, token, id, 0, strings.NewReader(content)).Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
 func checkFileCrashpoints(t *testing.T, options Options, root string, principal auth.Principal, token string) {
 	t.Helper()
 	run := func(name string, operate func(*testing.T, context.Context) ([]string, []int64)) {
@@ -257,55 +298,73 @@ func checkFileCrashpoints(t *testing.T, options Options, root string, principal 
 			}
 		})
 	}
-	run("SIGKILL with multipart still streaming", func(t *testing.T, ctx context.Context) ([]string, []int64) {
-		child := startFileCrashpointChild(t, ctx, root, "stream")
-		addr := child.nextLine(t, ctx)
-		conn := startBrokenUpload(t, ctx, addr, principal, token)
-		defer func() { _ = conn.Close() }()
+	resume := func(name, mode string, content string, interrupt func(*testing.T, context.Context, *fileCrashpointChild, string, Upload)) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			child := startFileCrashpointChild(t, ctx, root, mode)
+			addr := child.nextLine(t, ctx)
+			upload := crashpointCreate(t, ctx, addr, principal, token, mode+".bin", len(content))
+			interrupt(t, ctx, child, addr, upload)
+			child.kill(t, ctx)
 
-		keys, ids := waitForPartialWrite(t, ctx, options.Pool, root, principal.UserID)
-		child.kill(t, ctx)
-		return keys, ids
-	})
-	run("SIGKILL after fsync before metadata finalization", func(t *testing.T, ctx context.Context) ([]string, []int64) {
-		child := startFileCrashpointChild(t, ctx, root, "synced")
-		addr := child.nextLine(t, ctx)
-		dialer := net.Dialer{}
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = conn.Close() }()
-		deadline, _ := ctx.Deadline()
-		if err := conn.SetDeadline(deadline); err != nil {
-			t.Fatal(err)
-		}
-
-		const content = "original synced bytes\n"
-		body, typ := fileTestMultipart(t, true, content)
-		req := fileTestRequest(ctx, principal, token, "POST", "/api/files", typ, body)
-		if err := req.Write(conn); err != nil {
-			t.Fatal(err)
-		}
-		if line := child.nextLine(t, ctx); line != "metadata finalization reached" {
-			t.Fatalf("unexpected finalization signal: %q", line)
-		}
-
-		var key string
-		var id, reserved int64
-		err = options.Pool.QueryRow(ctx, `SELECT stored_file_name,id,reserved_bytes FROM fss.file_metadata
-			WHERE owner_id=$1 AND state='pending' AND disk_stage='owned' AND file_size IS NULL`,
-			principal.UserID,
-		).Scan(&key, &id, &reserved)
-		if err != nil || reserved != int64(len(content)) {
-			t.Fatalf("expected reservation before finalization: %d, %v", reserved, err)
-		}
-		if data, err := os.ReadFile(filepath.Join(root, key, "data")); err != nil || string(data) != content {
-			t.Fatalf("synced original bytes differ: %v", err)
-		}
-		child.kill(t, ctx)
-		return []string{key}, []int64{id}
-	})
+			service := openFileCrashpointStore(t, ctx, options, root)
+			if err := service.Recover(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+			handler := fileTestHandler(service)
+			received := fileTestReceived(t, ctx, service.Pool, root, upload.ID)
+			key := fileTestStoredKey(t, ctx, service.Pool, upload.ID)
+			path := fmt.Sprintf("/api/files/%d/download", upload.ID)
+			fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 404)
+			done := fileTestAppend(t, ctx, handler, principal, token, upload.ID, received, content[received:], http.StatusOK)
+			if done.File == nil {
+				t.Fatal("resumed upload was not published")
+			}
+			download := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 200)
+			if download.Body.String() != content {
+				t.Fatal("resumed bytes differ after restart")
+			}
+			deleteBody := strings.NewReader(fmt.Sprintf("[%d]", upload.ID))
+			fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "DELETE", "/api/files", "application/json", deleteBody), 200)
+			for range 2 {
+				if err := service.cleanup(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertFileTestCleanup(t, ctx, service.Pool, root, principal.UserID, []string{key})
+		})
+	}
+	resume("SIGKILL with a part still streaming", "stream", strings.Repeat("a", 2<<20),
+		func(t *testing.T, ctx context.Context, _ *fileCrashpointChild, addr string, upload Upload) {
+			conn := startBrokenUpload(t, ctx, addr, principal, token, upload.ID)
+			defer func() { _ = conn.Close() }()
+			waitForPartialWrite(t, ctx, root, fileTestStoredKey(t, ctx, options.Pool, upload.ID))
+		})
+	resume("SIGKILL after fsync before progress commit", "progress", "original synced bytes\n",
+		func(t *testing.T, ctx context.Context, child *fileCrashpointChild, addr string, upload Upload) {
+			crashpointAppend(t, ctx, addr, principal, token, upload.ID, "original synced bytes\n")
+			if line := child.nextLine(t, ctx); line != "progress commit reached" {
+				t.Fatalf("unexpected progress signal: %q", line)
+			}
+			key := fileTestStoredKey(t, ctx, options.Pool, upload.ID)
+			if data, err := os.ReadFile(filepath.Join(root, key, "data")); err != nil || string(data) != "original synced bytes\n" {
+				t.Fatalf("synced bytes differ: %v", err)
+			}
+		})
+	resume("SIGKILL after progress commit before publication", "publish", "complete but unpublished\n",
+		func(t *testing.T, ctx context.Context, child *fileCrashpointChild, addr string, upload Upload) {
+			crashpointAppend(t, ctx, addr, principal, token, upload.ID, "complete but unpublished\n")
+			if line := child.nextLine(t, ctx); line != "publication reached" {
+				t.Fatalf("unexpected publication signal: %q", line)
+			}
+			var received int64
+			if err := options.Pool.QueryRow(ctx, "SELECT received_bytes FROM fss.file_metadata WHERE id=$1 AND state='pending'",
+				upload.ID).Scan(&received); err != nil || received != int64(len("complete but unpublished\n")) {
+				t.Fatalf("expected committed progress before publication: %d %v", received, err)
+			}
+		})
 	run("SIGKILL after unlink before quota release", func(t *testing.T, ctx context.Context) ([]string, []int64) {
 		service := openFileCrashpointStore(t, ctx, options, root)
 		handler := fileTestHandler(service)
@@ -418,23 +477,10 @@ func checkFileCrashpoints(t *testing.T, options Options, root string, principal 
 		defer cancel()
 		child := startFileCrashpointChild(t, ctx, root, "published")
 		addr := child.nextLine(t, ctx)
-		var dialer net.Dialer
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = conn.Close() }()
-		deadline, _ := ctx.Deadline()
-		if err = conn.SetDeadline(deadline); err != nil {
-			t.Fatal(err)
-		}
 
 		const content = "published bytes survive a lost HTTP response\n"
-		body, typ := fileTestMultipart(t, true, content)
-		req := fileTestRequest(ctx, principal, token, "POST", "/api/files", typ, body)
-		if err := req.Write(conn); err != nil {
-			t.Fatal(err)
-		}
+		upload := crashpointCreate(t, ctx, addr, principal, token, "published.txt", len(content))
+		crashpointAppend(t, ctx, addr, principal, token, upload.ID, content)
 		if line := child.nextLine(t, ctx); line != "publication committed" {
 			t.Fatalf("unexpected publication signal: %q", line)
 		}
@@ -446,14 +492,18 @@ func checkFileCrashpoints(t *testing.T, options Options, root string, principal 
 		defer service.Close()
 
 		var id, size, reserved int64
-
 		var key string
-		err = options.Pool.QueryRow(ctx, `SELECT id,stored_file_name,file_size,reserved_bytes FROM fss.file_metadata
+		err := options.Pool.QueryRow(ctx, `SELECT id,stored_file_name,file_size,reserved_bytes FROM fss.file_metadata
 			WHERE owner_id=$1 AND state='ready'`, principal.UserID).Scan(&id, &key, &size, &reserved)
-		if err != nil || size != int64(len(content)) || reserved != size {
+		if err != nil || id != upload.ID || size != int64(len(content)) || reserved != size {
 			t.Fatalf("published metadata changed after restart: %v", err)
 		}
 		handler := fileTestHandler(service)
+		status := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", fmt.Sprintf("/api/uploads/%d", id), "", nil), 200)
+		var state Upload
+		if err := json.Unmarshal(status.Body.Bytes(), &state); err != nil || state.File == nil || state.ReceivedBytes != size {
+			t.Fatalf("lost response must be recoverable through the upload state: %s (%v)", status.Body, err)
+		}
 		path := fmt.Sprintf("/api/files/%d/download", id)
 		response := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 200)
 		if response.Body.String() != content {

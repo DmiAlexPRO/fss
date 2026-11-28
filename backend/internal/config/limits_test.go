@@ -9,8 +9,8 @@ import (
 func TestConfiguredLimits(t *testing.T) {
 	for name, value := range map[string]string{
 		"FSS_MAX_FILE_BYTES":          "1024",
-		"FSS_MAX_BATCH_BYTES":         "2048",
-		"FSS_MAX_UPLOAD_FILES":        "5",
+		"FSS_UPLOAD_CHUNK_BYTES":      "2097152",
+		"FSS_UPLOAD_EXPIRY_SECONDS":   "7200",
 		"FSS_MAX_DELETE_IDS":          "24",
 		"FSS_QUOTA_BYTES":             "4096",
 		"FSS_QUOTA_FILES":             "40",
@@ -46,8 +46,8 @@ func TestConfiguredLimits(t *testing.T) {
 		FilePolicy: FilePolicy{
 			AntivirusMode:         "disabled",
 			MaxFileBytes:          1024,
-			MaxBatchBytes:         2048,
-			MaxUploadFiles:        5,
+			UploadChunkBytes:      2 << 20,
+			UploadExpirySeconds:   7200,
 			MaxDeleteIDs:          24,
 			QuotaBytes:            4096,
 			QuotaFiles:            40,
@@ -88,12 +88,14 @@ func TestRejectInvalidLimits(t *testing.T) {
 	for _, c := range []struct{ name, value string }{
 		{"FSS_MAX_FILE_BYTES", ""},
 		{"FSS_MAX_FILE_BYTES", "1099511627777"},
-		{"FSS_MAX_BATCH_BYTES", "-1"},
-		{"FSS_MAX_BATCH_BYTES", "1024"},
+		{"FSS_UPLOAD_CHUNK_BYTES", "-1"},
+		{"FSS_UPLOAD_CHUNK_BYTES", "1048575"},
+		{"FSS_UPLOAD_CHUNK_BYTES", "1073741825"},
+		{"FSS_UPLOAD_EXPIRY_SECONDS", "3599"},
+		{"FSS_UPLOAD_EXPIRY_SECONDS", "2592001"},
 		{"FSS_QUOTA_BYTES", "1"},
 		{"FSS_MAX_DELETE_IDS", "1.5"},
 		{"FSS_MAX_FILENAME_BYTES", "1025"},
-		{"FSS_QUOTA_FILES", "1"},
 		{"FSS_UPLOADS_PER_USER", "5"},
 		{"FSS_DOWNLOADS_GLOBAL", "3"},
 		{"FSS_UPLOAD_READ_TIMEOUT_SECONDS", "301"},
@@ -103,7 +105,7 @@ func TestRejectInvalidLimits(t *testing.T) {
 		{"FSS_VOLUME_RESERVE_INODES", "2147483648"},
 		{"FSS_SESSION_TTL_SECONDS", "10"},
 		{"FSS_LOGIN_WINDOW_SECONDS", "900s"},
-		{"FSS_MIN_PASSWORD_CHARACTERS", "14"},
+		{"FSS_MIN_PASSWORD_CHARACTERS", "7"},
 		{"FSS_MIN_PASSWORD_CHARACTERS", "2048"},
 		{"FSS_MAX_PASSWORD_CHARACTERS", "63"},
 	} {

@@ -14,7 +14,7 @@ positive_integer() {
     printf '%s\n' "$value"
 }
 
-batch=$(positive_integer FSS_MAX_BATCH_BYTES "${FSS_MAX_BATCH_BYTES-104857600}" 1099511627776)
+chunk=$(positive_integer FSS_UPLOAD_CHUNK_BYTES "${FSS_UPLOAD_CHUNK_BYTES-67108864}" 1073741824)
 upload_idle=$(positive_integer FSS_UPLOAD_READ_TIMEOUT_SECONDS "${FSS_UPLOAD_READ_TIMEOUT_SECONDS-30}" 86400)
 upload_timeout=$(positive_integer FSS_UPLOAD_TIMEOUT_SECONDS "${FSS_UPLOAD_TIMEOUT_SECONDS-300}" 86400)
 download_idle=$(positive_integer FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS "${FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS-30}" 86400)
@@ -25,7 +25,7 @@ login_rate=$(positive_integer FSS_PROXY_LOGIN_RATE_PER_MINUTE "${FSS_PROXY_LOGIN
 login_burst=$(positive_integer FSS_PROXY_LOGIN_BURST "${FSS_PROXY_LOGIN_BURST-20}" 10000)
 client_connections=$(positive_integer FSS_PROXY_CLIENT_CONNECTIONS "${FSS_PROXY_CLIENT_CONNECTIONS-32}" 512)
 
-upload_body=$((batch + 1048576))
+upload_body=$chunk
 json_body=$((1024 + 12 * password_chars + 224 * 100))
 if [ "$json_body" -lt 16384 ]; then json_body=16384; fi
 proxy_read=$upload_timeout

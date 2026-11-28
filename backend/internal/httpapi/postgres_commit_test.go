@@ -194,7 +194,7 @@ func checkAuthCommitLoss(t *testing.T, app, operator *pgxpool.Pool, blocklist, s
 
 				if scenario.Committed {
 					wantResponse(t, send(healthy, http.MethodGet, "/api/session", token, nil),
-						http.StatusUnauthorized, "authentication_required",
+						http.StatusNoContent, "",
 					)
 				} else {
 					wantResponse(t, send(healthy, http.MethodGet, "/api/session", token, nil), http.StatusOK, current.SessionID)

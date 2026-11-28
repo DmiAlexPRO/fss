@@ -75,6 +75,9 @@ func (s *Service) delete(w http.ResponseWriter, r *http.Request) {
 			result.Errors = append(result.Errors, DeleteError{ID: id, Code: "not_found"})
 		}
 	}
+	if len(result.DeletedIDs) > 0 {
+		s.wakeCleanup()
+	}
 	if len(result.DeletedIDs) >= massDeletionThreshold {
 		s.Logger.Warn("mass deletion", "user_id", p.UserID, "count", len(result.DeletedIDs),
 			"request_id", httpapi.RequestID(ctx))
@@ -202,6 +205,7 @@ func (s *Service) openDownload(ctx context.Context, p auth.Principal, id int64, 
 		if err != nil {
 			return err
 		}
+		d.meta.ID = id
 
 		file, err := s.Storage.Read(key, token)
 		if err != nil {
@@ -279,17 +283,83 @@ func (s *Service) streamDownload(w http.ResponseWriter, r *http.Request, d *down
 	stop := context.AfterFunc(ctx, d.close)
 	defer stop()
 
+	size := d.meta.FileSize
+	etag := `"` + strconv.FormatInt(d.meta.ID, 10) + `-` + strconv.FormatInt(size, 10) + `"`
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(d.meta.FileSize, 10))
 	w.Header().Set("Content-Disposition", attachmentDisposition(d.meta.FileName))
-	w.WriteHeader(http.StatusOK)
-	if n, err := io.Copy(w, d.file); err != nil || n != d.meta.FileSize {
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("ETag", etag)
+
+	start, length, status := int64(0), size, http.StatusOK
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && ifRangeMatches(r, etag) {
+		first, count, ok := singleRange(rangeHeader, size)
+		switch {
+		case ok && count == 0:
+			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
+			httpapi.WriteError(w, r, http.StatusRequestedRangeNotSatisfiable, "range_not_satisfiable", "Запрошенный диапазон вне файла")
+			return false
+		case ok:
+			start, length, status = first, count, http.StatusPartialContent
+			w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(first, 10)+"-"+
+				strconv.FormatInt(first+count-1, 10)+"/"+strconv.FormatInt(size, 10))
+		}
+	}
+	if _, err := d.file.Seek(start, io.SeekStart); err != nil {
+		s.writeError(w, r, err)
+		return false
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(status)
+	if n, err := io.CopyN(w, d.file, length); err != nil || n != length {
 		panic(http.ErrAbortHandler)
 	}
 	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		panic(http.ErrAbortHandler)
 	}
 	return true
+}
+
+func ifRangeMatches(r *http.Request, etag string) bool {
+	condition := r.Header.Get("If-Range")
+	return condition == "" || condition == etag
+}
+
+// singleRange returns ok=false for syntax it ignores and count=0 for an unsatisfiable range.
+func singleRange(header string, size int64) (start, count int64, ok bool) {
+	spec, found := strings.CutPrefix(header, "bytes=")
+	if !found || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	first, last, found := strings.Cut(strings.TrimSpace(spec), "-")
+	if !found {
+		return 0, 0, false
+	}
+	if first == "" {
+		suffix, err := strconv.ParseInt(last, 10, 64)
+		if err != nil || suffix < 0 {
+			return 0, 0, false
+		}
+		if suffix == 0 || size == 0 {
+			return 0, 0, true
+		}
+		suffix = min(suffix, size)
+		return size - suffix, suffix, true
+	}
+	start, err := strconv.ParseInt(first, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, false
+	}
+	end := size - 1
+	if last != "" {
+		if end, err = strconv.ParseInt(last, 10, 64); err != nil || end < start {
+			return 0, 0, false
+		}
+		end = min(end, size-1)
+	}
+	if start >= size {
+		return 0, 0, true
+	}
+	return start, end - start + 1, true
 }
 
 func attachmentDisposition(name string) string {

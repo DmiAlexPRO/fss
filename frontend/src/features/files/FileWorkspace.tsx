@@ -1,37 +1,17 @@
 import {
-  CloudUploadOutlined,
   DeleteOutlined,
   DownloadOutlined,
   FileOutlined,
   InboxOutlined,
-  PlusOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import {
-  Button,
-  Empty,
-  Modal,
-  Progress,
-  Table,
-  Tag,
-  Upload,
-  type TableProps,
-  type UploadFile,
-} from 'antd'
+import { Button, Empty, Modal, Table, Tag, type TableProps } from 'antd'
 import { useEffect, useRef, useState } from 'react'
-import {
-  api,
-  downloadFailure,
-  describe,
-  outcomeUnknown,
-  uploadFiles,
-  type FileMeta,
-  type UploadProgress,
-} from '../../api/client'
+import { api, downloadFailure, describe, outcomeUnknown, type FileMeta } from '../../api/client'
 import { failure, Notice, useRetrySeconds, type Feedback } from '../../shared/ui/feedback'
 import { formatBytes, formatDate } from '../../shared/lib/format'
-import { existingSelection, fileExtension, validateBatch } from './batch'
+import { existingSelection, fileExtension } from './batch'
 import {
   filesKey,
   refreshFiles,
@@ -41,6 +21,7 @@ import {
   type SessionController,
 } from '../auth/session'
 import { StorageIndicator } from './StorageIndicator'
+import { UploadPanel } from './UploadPanel'
 
 function downloadHref(id: number) {
   return `/api/files/${id}/download`
@@ -48,10 +29,6 @@ function downloadHref(id: number) {
 
 function prettyExtension(name: string) {
   return fileExtension(name).slice(1).toUpperCase()
-}
-
-function pickFiles(list: UploadFile[]) {
-  return list.flatMap((item) => (item.originFileObj ? [item.originFileObj] : []))
 }
 
 export function FileWorkspace({
@@ -64,10 +41,8 @@ export function FileWorkspace({
   active: boolean
 }) {
   const { filePolicy: policy } = scope.session
-  const [batch, setBatch] = useState<UploadFile[]>([])
   const [selected, setSelected] = useState<number[]>([])
   const [confirmDelete, setConfirmDelete] = useState(false)
-  const [progress, setProgress] = useState<UploadProgress>()
   const [feedback, setFeedback] = useState<Feedback>()
   const [downloadIssue, setDownloadIssue] = useState<Feedback>()
   const [retryAt, setRetryAt] = useState(0)
@@ -103,19 +78,11 @@ export function FileWorkspace({
   const storage = useQuery({
     queryKey: storageKey(scope),
     queryFn: ({ signal }) => read(signal, api.storage),
-    refetchInterval: active ? (busy ? 3_000 : 30_000) : false,
-  })
-  const upload = useMutation({
-    mutationFn: (files: File[]) =>
-      uploadFiles(
-        scope.id,
-        files,
-        scope.controller.signal,
-        scope.session.filePolicy.uploadTimeoutSeconds,
-        (status) => {
-          if (controller.current(scope)) setProgress(status)
-        },
-      ),
+    refetchInterval: (query) => {
+      if (!active) return false
+      if (query.state.data?.releasingFiles) return 1_000
+      return busy ? 3_000 : 30_000
+    },
   })
   const remove = useMutation({
     mutationFn: async (ids: number[]) => {
@@ -135,8 +102,6 @@ export function FileWorkspace({
     setSelected((ids) => existingSelection(ids, available))
   }, [list.data, list.dataUpdatedAt])
 
-  const selectedFiles = pickFiles(batch)
-  const batchError = validateBatch(selectedFiles, policy)
   const available = new Set(list.data?.map((file) => file.id))
   const selection = existingSelection(selected, available)
   const limitExceeded = selection.length > policy.maxDeleteIds
@@ -190,26 +155,6 @@ export function FileWorkspace({
     }
   }
 
-  function sendBatch() {
-    void withMutation(async () => {
-      if (!selectedFiles.length) return
-      const issue = validateBatch(selectedFiles, scope.session.filePolicy)
-      if (issue) {
-        setFeedback({ type: 'error', message: issue })
-        return
-      }
-      setProgress({ kind: 'sending', percent: 0 })
-      await upload.mutateAsync(selectedFiles).finally(() => {
-        upload.reset()
-        if (controller.current(scope)) setProgress(undefined)
-      })
-      if (!controller.current(scope)) return
-      setBatch([])
-      setFeedback({ type: 'success', message: 'Файлы загружены. Антивирусная проверка отключена.' })
-      await reconcile()
-    })
-  }
-
   function deleteSelected() {
     setConfirmDelete(false)
     void withMutation(async () => {
@@ -257,7 +202,7 @@ export function FileWorkspace({
     {
       title: 'Имя файла',
       dataIndex: 'fileName',
-      render: (name: string, file) => (
+      render: (name: string) => (
         <div className="file-name-cell">
           <div className="file-icon">
             <FileOutlined aria-hidden="true" />
@@ -266,9 +211,19 @@ export function FileWorkspace({
             <span className="file-name" dir="auto">
               {name}
             </span>
-            <small>{prettyExtension(name) || file.mimeType}</small>
+            <small>{prettyExtension(name) || 'Без расширения'}</small>
           </div>
         </div>
+      ),
+    },
+    {
+      title: 'Тип',
+      dataIndex: 'mimeType',
+      width: 190,
+      render: (mime: string) => (
+        <span className="file-mime" title="Определён по первым байтам файла">
+          {mime}
+        </span>
       ),
     },
     { title: 'Размер', dataIndex: 'fileSize', width: 105, render: formatBytes },
@@ -340,71 +295,12 @@ export function FileWorkspace({
         sandbox="allow-same-origin allow-downloads"
         onLoad={reportDownloadFailure}
       />
-      <section className="upload-panel" aria-labelledby="upload-heading">
-        <div className="upload-intro">
-          <div className="upload-icon">
-            <CloudUploadOutlined aria-hidden="true" />
-          </div>
-          <div>
-            <h2 id="upload-heading">Загрузка файлов</h2>
-            <p className="caption-meta">
-              Любые типы файлов · до {formatBytes(policy.maxFileBytes)} на файл
-            </p>
-            <p className="caption-meta">
-              До {policy.maxUploadFiles} файлов и {formatBytes(policy.maxBatchBytes)} за раз
-            </p>
-          </div>
-        </div>
-        <div className="upload-controls">
-          <Upload
-            multiple
-            beforeUpload={() => false}
-            fileList={batch}
-            showUploadList={false}
-            disabled={!active || busy}
-            onChange={({ fileList }) => setBatch(fileList)}
-          >
-            <Button icon={<PlusOutlined aria-hidden="true" />} disabled={!active || busy}>
-              Выбрать файлы
-            </Button>
-          </Upload>
-          <Button
-            type="primary"
-            icon={<CloudUploadOutlined aria-hidden="true" />}
-            onClick={sendBatch}
-            disabled={mutationsLocked || !selectedFiles.length || Boolean(batchError)}
-          >
-            Загрузить
-          </Button>
-        </div>
-        {batch.length > 0 && (
-          <div className="upload-details">
-            <ul className="picked-files" aria-label="Файлы для загрузки">
-              {batch.map((file) => (
-                <li key={file.uid}>
-                  <FileOutlined aria-hidden="true" /> <span title={file.name}>{file.name}</span>
-                </li>
-              ))}
-            </ul>
-            <Button type="link" onClick={() => setBatch([])} disabled={!active || busy}>
-              Очистить
-            </Button>
-          </div>
-        )}
-        {batchError && (
-          <div className="upload-status">
-            <Notice feedback={{ type: 'error', message: batchError }} />
-          </div>
-        )}
-        {progress && (
-          <div className="upload-status" role="status" aria-live="polite">
-            {progress.kind === 'waiting' ? 'Ждём ответа сервера…' : 'Передаём файлы…'}
-            {progress.kind === 'sending' && progress.percent !== undefined && (
-              <Progress percent={progress.percent} status="active" />
-            )}
-          </div>
-        )}
-      </section>
+      <UploadPanel
+        scope={scope}
+        controller={controller}
+        active={active}
+        onPublished={() => void reconcile()}
+      />
 
       <Notice feedback={feedback} seconds={seconds} />
       <Notice feedback={downloadIssue} seconds={downloadSeconds} />

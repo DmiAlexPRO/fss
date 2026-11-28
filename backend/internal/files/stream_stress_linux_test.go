@@ -9,13 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,36 +55,71 @@ func fileTestCall(t *testing.T, handler http.Handler, req *http.Request, status 
 	return rec
 }
 
-func fileTestMultipart(t *testing.T, complete bool, parts ...string) (*bytes.Buffer, string) {
+const fileTestFingerprint = "abababababababababababababababababababababababababababababababab"
+
+func fileTestCreate(t *testing.T, ctx context.Context, handler http.Handler, principal auth.Principal, token, name string, size int) Upload {
 	t.Helper()
-	body := new(bytes.Buffer)
-	writer := multipart.NewWriter(body)
-	for i, content := range parts {
-		part, err := writer.CreateFormFile("files", fmt.Sprintf("test-%d.txt", i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = io.WriteString(part, content); err != nil {
-			t.Fatal(err)
+	body, err := json.Marshal(map[string]any{"fileName": name, "fileSize": size, "fingerprint": fileTestFingerprint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := fileTestRequest(ctx, principal, token, "POST", "/api/uploads", "application/json", bytes.NewReader(body))
+	rec := fileTestCall(t, handler, req, http.StatusCreated)
+	var upload Upload
+	if err := json.Unmarshal(rec.Body.Bytes(), &upload); err != nil || upload.ID == 0 {
+		t.Fatalf("create upload response: %v (%s)", err, rec.Body)
+	}
+	return upload
+}
+
+func fileTestAppendRequest(ctx context.Context, principal auth.Principal, token string, id, offset int64, body io.Reader) *http.Request {
+	req := fileTestRequest(ctx, principal, token, "PATCH", fmt.Sprintf("/api/uploads/%d", id), uploadContentType, body)
+	req.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+	return req
+}
+
+func fileTestAppend(t *testing.T, ctx context.Context, handler http.Handler, principal auth.Principal, token string, id, offset int64, content string, status int) Upload {
+	t.Helper()
+	rec := fileTestCall(t, handler, fileTestAppendRequest(ctx, principal, token, id, offset, strings.NewReader(content)), status)
+	var upload Upload
+	if status == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &upload); err != nil {
+			t.Fatalf("append response: %v (%s)", err, rec.Body)
 		}
 	}
-	if complete {
-		if err := writer.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return body, writer.FormDataContentType()
+	return upload
 }
 
 func fileTestUpload(t *testing.T, ctx context.Context, handler http.Handler, principal auth.Principal, token, content string) FileMeta {
 	t.Helper()
-	body, typ := fileTestMultipart(t, true, content)
-	rec := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "POST", "/api/files", typ, body), 201)
-	var metas []FileMeta
-	if err := json.Unmarshal(rec.Body.Bytes(), &metas); err != nil || len(metas) != 1 {
-		t.Fatalf("upload response: %v (%s)", err, rec.Body)
+	upload := fileTestCreate(t, ctx, handler, principal, token, "test.txt", len(content))
+	if upload.File == nil {
+		upload = fileTestAppend(t, ctx, handler, principal, token, upload.ID, 0, content, http.StatusOK)
 	}
-	return metas[0]
+	if upload.File == nil || upload.File.AntivirusStatus != "not_scanned" {
+		t.Fatalf("upload was not published: %+v", upload)
+	}
+	return *upload.File
+}
+
+func fileTestReserve(t *testing.T, ctx context.Context, service *Service, principal auth.Principal, name string, size int64) object {
+	t.Helper()
+	upload, err := service.reserveUpload(ctx, principal, storage.RandomUUID(), uploadRequest{
+		FileName: name, FileSize: &size, Fingerprint: fileTestFingerprint,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return upload.object
+}
+
+func fileTestStoredKey(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id int64) string {
+	t.Helper()
+	var key string
+	if err := pool.QueryRow(ctx, "SELECT stored_file_name FROM fss.file_metadata WHERE id=$1", id).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
 
 func fileTestWait(t *testing.T, ctx context.Context, description string, condition func() (bool, error)) {
@@ -107,7 +142,9 @@ func fileTestWait(t *testing.T, ctx context.Context, description string, conditi
 	}
 }
 
-func startBrokenUpload(t *testing.T, ctx context.Context, addr string, principal auth.Principal, token string) net.Conn {
+const brokenChunkBytes = (1 << 20) + (16 << 10)
+
+func startBrokenUpload(t *testing.T, ctx context.Context, addr string, principal auth.Principal, token string, id int64) net.Conn {
 	t.Helper()
 	dialer := net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
@@ -119,11 +156,9 @@ func startBrokenUpload(t *testing.T, ctx context.Context, addr string, principal
 	if err := conn.SetDeadline(deadline); err != nil {
 		t.Fatal(err)
 	}
-
-	body, typ := fileTestMultipart(t, false, "complete but unpublished\n", strings.Repeat("a", (1<<20)+(16<<10)))
 	_, err = fmt.Fprintf(
 		conn,
-		"POST /api/files HTTP/1.1\r\n"+
+		"PATCH /api/uploads/%d HTTP/1.1\r\n"+
 			"Host: %s\r\n"+
 			"Origin: %s\r\n"+
 			"X-FSS-CSRF: 1\r\n"+
@@ -131,51 +166,44 @@ func startBrokenUpload(t *testing.T, ctx context.Context, addr string, principal
 			"X-FSS-Client-IP: 127.0.0.1\r\n"+
 			"Cookie: __Host-fss_session=%s\r\n"+
 			"Content-Type: %s\r\n"+
+			"Upload-Offset: 0\r\n"+
 			"Content-Length: %d\r\n"+
 			"\r\n",
-		addr, fileTestOrigin, principal.SessionID, token, typ, body.Len()+4096,
+		id, addr, fileTestOrigin, principal.SessionID, token, uploadContentType, brokenChunkBytes+4096,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := body.WriteTo(conn); err != nil {
+	if _, err := io.WriteString(conn, strings.Repeat("a", brokenChunkBytes)); err != nil {
 		t.Fatal(err)
 	}
 	return conn
 }
 
-func waitForPartialWrite(t *testing.T, ctx context.Context, pool *pgxpool.Pool, root string, owner int64) (keys []string, ids []int64) {
+func waitForPartialWrite(t *testing.T, ctx context.Context, root, key string) {
 	t.Helper()
-	fileTestWait(t, ctx, "two pending objects and an actual partial write", func() (bool, error) {
-		rows, err := pool.Query(ctx, `SELECT stored_file_name,id,reserved_bytes,file_size IS NOT NULL
-			FROM fss.file_metadata WHERE owner_id=$1 AND state='pending' AND disk_stage='owned' ORDER BY id`, owner)
+	fileTestWait(t, ctx, "an actual partial write", func() (bool, error) {
+		stat, err := os.Stat(filepath.Join(root, key, "data"))
 		if err != nil {
 			return false, err
 		}
-		defer rows.Close()
-		keys, ids = nil, nil
-		for rows.Next() {
-			var key string
-			var id, reserved int64
-			var complete bool
-			if err := rows.Scan(&key, &id, &reserved, &complete); err != nil {
-				return false, err
-			}
-			if len(keys) == 0 && !complete || len(keys) == 1 && (complete || reserved != 1<<20) {
-				return false, nil
-			}
-			stat, err := os.Stat(filepath.Join(root, key, "data"))
-			if errors.Is(err, os.ErrNotExist) || err == nil && stat.Size() != reserved {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			keys, ids = append(keys, key), append(ids, id)
-		}
-		return len(keys) == 2, rows.Err()
+		return stat.Size() >= 1<<20, nil
 	})
-	return keys, ids
+}
+
+func fileTestReceived(t *testing.T, ctx context.Context, pool *pgxpool.Pool, root string, id int64) int64 {
+	t.Helper()
+	var key string
+	var received int64
+	if err := pool.QueryRow(ctx, "SELECT stored_file_name,received_bytes FROM fss.file_metadata WHERE id=$1 AND state='pending'", id).
+		Scan(&key, &received); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Stat(filepath.Join(root, key, "data"))
+	if err != nil || stat.Size() < received {
+		t.Fatalf("confirmed bytes are not on disk: received=%d, %v", received, err)
+	}
+	return received
 }
 
 func assertFileTestCleanup(t *testing.T, ctx context.Context, pool *pgxpool.Pool, root string, owner int64, keys []string) {
@@ -233,24 +261,25 @@ func checkFileStress(t *testing.T, base *Service, root string, principal auth.Pr
 	}
 	handler := fileTestHandler(service)
 
-	t.Run("client disconnect after a partial write", func(t *testing.T) {
+	t.Run("client disconnect keeps written bytes for resumption", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
+		const total = 2 << 20
 		done := make(chan struct{})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			if req.Method == "POST" {
+			if req.Method == "PATCH" {
 				defer close(done)
 			}
 			handler.ServeHTTP(w, req)
 		}))
 		defer server.Close()
-		conn := startBrokenUpload(t, ctx, server.Listener.Addr().String(), principal, token)
+		upload := fileTestCreate(t, ctx, handler, principal, token, "resumed.bin", total)
+		key := fileTestStoredKey(t, ctx, service.Pool, upload.ID)
+		conn := startBrokenUpload(t, ctx, server.Listener.Addr().String(), principal, token, upload.ID)
 		defer func() { _ = conn.Close() }()
-		keys, ids := waitForPartialWrite(t, ctx, service.Pool, root, principal.UserID)
-		for _, id := range ids {
-			path := fmt.Sprintf("/api/files/%d/download", id)
-			fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 404)
-		}
+		waitForPartialWrite(t, ctx, root, key)
+		path := fmt.Sprintf("/api/files/%d/download", upload.ID)
+		fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 404)
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -259,7 +288,32 @@ func checkFileStress(t *testing.T, base *Service, root string, principal auth.Pr
 		case <-ctx.Done():
 			t.Fatal("upload handler did not finish after client disconnect")
 		}
-		assertFileTestCleanup(t, ctx, service.Pool, root, principal.UserID, keys)
+		received := fileTestReceived(t, ctx, service.Pool, root, upload.ID)
+		if received != brokenChunkBytes {
+			t.Fatalf("received %d bytes, want the %d written before the disconnect", received, brokenChunkBytes)
+		}
+		status := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", fmt.Sprintf("/api/uploads/%d", upload.ID), "", nil), 200)
+		var state Upload
+		if err := json.Unmarshal(status.Body.Bytes(), &state); err != nil || state.ReceivedBytes != received || state.File != nil {
+			t.Fatalf("upload state after disconnect: %s (%v)", status.Body, err)
+		}
+		fileTestAppend(t, ctx, handler, principal, token, upload.ID, 0, "a", http.StatusConflict)
+		finished := fileTestAppend(t, ctx, handler, principal, token, upload.ID, received, strings.Repeat("a", int(total-received)), http.StatusOK)
+		if finished.File == nil {
+			t.Fatal("completed upload was not published")
+		}
+		download := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", path, "", nil), 200)
+		if download.Body.String() != strings.Repeat("a", total) {
+			t.Fatal("resumed bytes differ")
+		}
+		deleteBody := strings.NewReader(fmt.Sprintf("[%d]", upload.ID))
+		fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "DELETE", "/api/files", "application/json", deleteBody), 200)
+		for range 2 {
+			if err := service.cleanup(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertFileTestCleanup(t, ctx, service.Pool, root, principal.UserID, []string{key})
 	})
 	for _, scenario := range []struct {
 		name          string
@@ -410,10 +464,7 @@ func checkCleanupProgress(t *testing.T, base *Service, root string, principal au
 		t.Fatal(err)
 	}
 
-	blocker, err := service.reserveObject(ctx, principal, storage.RandomUUID(), "blocked.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
+	blocker := fileTestReserve(t, ctx, service, principal, "blocked.txt", 1)
 	if err := service.Storage.CreateObject(blocker.Key, blocker.Token); err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ export interface paths {
         /**
          * Получить идентификатор сессии, логин и действующие правила файлов
          * @description Проверяет действующую сессию без обновления lastSeenAt и продления срока бездействия.
+         *     Отсутствие сессии — обычное состояние до входа, поэтому оно возвращается как 204, а не как ошибка.
          */
         get: operations["getSession"];
         put?: never;
@@ -117,15 +118,7 @@ export interface paths {
         /** Получить все опубликованные файлы владельца */
         get: operations["listFiles"];
         put?: never;
-        /**
-         * Загрузить одну партию файлов
-         * @description Партия публикуется целиком после проверок прав доступа, имён, лимитов и квот.
-         *     Действующие лимиты доступны в Session.filePolicy.
-         *     Принимаются любые типы файлов, включая файлы без расширения и произвольные бинарные данные.
-         *     Содержимое хранится без изменения, распаковки и структурного разбора; MIME части не считается доверенным.
-         *     Если ответ потерян, клиент обновляет список. Повторный POST создаёт новую партию.
-         */
-        post: operations["uploadFiles"];
+        post?: never;
         /**
          * Удалить выбранные файлы владельца
          * @description Число ID ограничено Session.filePolicy.maxDeleteIds; предел JSON рассчитывается из этого лимита, не менее 8 КиБ.
@@ -134,6 +127,74 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Получить незавершённые загрузки владельца
+         * @description Возвращаются загрузки, которые ещё не опубликованы и не истекли. По отпечатку, имени и размеру
+         *     интерфейс находит загрузку для повторно выбранного файла и продолжает её с receivedBytes.
+         */
+        get: operations["listUploads"];
+        put?: never;
+        /**
+         * Начать загрузку одного файла
+         * @description Сервер проверяет имя, размер, квоту владельца и свободное место на томе и сразу резервирует
+         *     весь размер файла в квоте. Байты передаются частями через PATCH /uploads/{id}.
+         *     Файл публикуется и появляется в GET /files, когда принят последний байт; пустой файл
+         *     публикуется сразу этим запросом. Каждый файл публикуется независимо от других.
+         *     Незавершённая загрузка удаляется через Session.filePolicy.uploadExpirySeconds без новых частей.
+         *     Принимаются любые типы файлов; содержимое хранится без изменения и разбора.
+         */
+        post: operations["createUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/uploads/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["FileId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Получить принятый объём загрузки
+         * @description Для незавершённой загрузки возвращает receivedBytes — смещение, с которого продолжается передача.
+         *     Для опубликованной загрузки receivedBytes равен fileSize и есть file. Клиент вызывает метод после
+         *     обрыва или неизвестного результата PATCH.
+         */
+        get: operations["getUpload"];
+        put?: never;
+        post?: never;
+        /**
+         * Отменить незавершённую загрузку
+         * @description Принятые байты удаляются, резерв квоты освобождается.
+         */
+        delete: operations["cancelUpload"];
+        options?: never;
+        head?: never;
+        /**
+         * Передать следующую часть файла
+         * @description Тело — байты файла начиная с Upload-Offset, не больше Session.filePolicy.uploadChunkBytes.
+         *     Upload-Offset должен совпадать с receivedBytes, иначе 409 offset_mismatch. Если соединение
+         *     оборвалось, сервер сохраняет уже записанные на диск байты части; клиент запрашивает receivedBytes
+         *     и продолжает с него. Одновременно для загрузки выполняется не больше одного PATCH.
+         *     Когда принят последний байт, файл публикуется и ответ содержит file. PATCH с пустым телом и
+         *     Upload-Offset, равным fileSize, повторяет публикацию, если предыдущий ответ потерян.
+         *     Каждый PATCH продлевает срок хранения незавершённой загрузки.
+         */
+        patch: operations["appendUpload"];
         trace?: never;
     };
     "/files/{id}/download": {
@@ -145,9 +206,9 @@ export interface paths {
         };
         /**
          * Скачать опубликованный файл владельца
-         * @description При успешном скачивании GET возвращает полный файл с HTTP 200, в том числе при наличии
-         *     Range или условных заголовков If-Match, If-None-Match, If-Modified-Since,
-         *     If-Unmodified-Since и If-Range. Докачка и ответы 206/304 не используются.
+         * @description Без Range возвращается полный файл с HTTP 200. Один диапазон bytes в Range даёт 206, чтобы
+         *     браузер мог докачать большой файл. If-Range сравнивается с ETag; при несовпадении,
+         *     нескольких диапазонах или неизвестном формате возвращается полный файл. Ответы 304 не используются.
          */
         get: operations["downloadFile"];
         put?: never;
@@ -213,6 +274,14 @@ export interface components {
             usedBytes: number;
             /** @description Файлы владельца, учитываемые в квоте */
             usedFiles: number;
+            /**
+             * @description Часть usedBytes, которая принадлежит удалённым файлам и освобождается фоновой очисткой.
+             *     Очистка запускается сразу после удаления; пока значение больше нуля, интерфейс показывает
+             *     освобождение и перечитывает заполнение.
+             */
+            releasingBytes: number;
+            /** @description Часть usedFiles, которая освобождается фоновой очисткой */
+            releasingFiles: number;
             quotaBytes: number;
             quotaFiles: number;
         };
@@ -221,8 +290,8 @@ export interface components {
          * @example {
          *       "antivirusMode": "disabled",
          *       "maxFileBytes": 26214400,
-         *       "maxBatchBytes": 104857600,
-         *       "maxUploadFiles": 10,
+         *       "uploadChunkBytes": 67108864,
+         *       "uploadExpirySeconds": 604800,
          *       "maxDeleteIds": 100,
          *       "quotaBytes": 2147483648,
          *       "quotaFiles": 1000,
@@ -238,15 +307,16 @@ export interface components {
              */
             antivirusMode: "disabled";
             maxFileBytes: number;
-            /** @description Сумма размеров файлов без заголовков multipart */
-            maxBatchBytes: number;
-            maxUploadFiles: number;
+            /** @description Наибольший размер одной части PATCH /uploads/{id} */
+            uploadChunkBytes: number;
+            /** @description Через сколько секунд без новых частей незавершённая загрузка удаляется */
+            uploadExpirySeconds: number;
             maxDeleteIds: number;
             quotaBytes: number;
             quotaFiles: number;
             /** @description Максимальная длина имени файла в байтах UTF-8 */
             maxFilenameBytes: number;
-            /** @description Общий серверный срок загрузки партии в секундах */
+            /** @description Серверный срок передачи одной части в секундах */
             uploadTimeoutSeconds: number;
             /** @description Серверный срок короткого запроса в секундах */
             requestTimeoutSeconds: number;
@@ -280,6 +350,27 @@ export interface components {
              * @enum {string}
              */
             antivirusStatus: "clean" | "not_scanned";
+        };
+        /**
+         * @description SHA-256 в hex, который клиент вычисляет по размеру, времени изменения и первому МиБ файла.
+         *     Сервер хранит его без проверки и возвращает, чтобы повторно выбранный файл можно было сопоставить с загрузкой.
+         */
+        Fingerprint: string;
+        Upload: {
+            /** @description После публикации совпадает с id файла */
+            id: components["schemas"]["FileId"];
+            fileName: string;
+            fileSize: number;
+            /** @description Сколько байтов принято и сохранено; следующая часть начинается с этого смещения */
+            receivedBytes: number;
+            fingerprint: components["schemas"]["Fingerprint"];
+            /**
+             * Format: date-time
+             * @description Когда незавершённая загрузка будет удалена без новых частей. Отсутствует у опубликованной.
+             */
+            expiresAt?: string;
+            /** @description Есть, когда файл опубликован */
+            file?: components["schemas"]["FileMeta"];
         };
         FileList: components["schemas"]["FileMeta"][];
         DeleteResult: {
@@ -318,7 +409,10 @@ export interface components {
                 "application/json": components["schemas"]["Session"];
             };
         };
-        /** @description invalid_request для некорректного тела, ID или X-FSS-Session, invalid_filename для недопустимого имени файла */
+        /**
+         * @description invalid_request для некорректного тела, ID, Upload-Offset, X-FSS-Session или части, переданной не полностью;
+         *     invalid_filename для недопустимого имени файла
+         */
         BadRequest: {
             headers: {
                 [name: string]: unknown;
@@ -367,7 +461,16 @@ export interface components {
                 "application/json": components["schemas"]["ApiError"];
             };
         };
-        /** @description limit_exceeded — превышен предел тела, размера файла или числа элементов партии */
+        /** @description not_found — загрузка отсутствует, принадлежит другому владельцу, отменена или истекла */
+        UploadNotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ApiError"];
+            };
+        };
+        /** @description limit_exceeded — превышен предел тела, размера файла, части или числа ID */
         LimitExceeded: {
             headers: {
                 [name: string]: unknown;
@@ -409,7 +512,8 @@ export interface components {
             };
         };
         /**
-         * @description service_unavailable — зависимость временно недоступна. При загрузке возможен storage_unavailable.
+         * @description service_unavailable — зависимость временно недоступна. При загрузке возможен storage_unavailable,
+         *     в том числе когда на томе не хватает места для файла.
          *     Для изменяющего запроса operation_outcome_unknown означает, что подтверждение commit потеряно
          *     и повторная проверка результата через БД пока невозможна. Клиент обновляет
          *     сессию или список файлов без автоматического повтора операции.
@@ -468,7 +572,13 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["Session"];
-            401: components["responses"]["Unauthorized"];
+            /** @description Сессии нет */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             502: components["responses"]["GatewayFailure"];
             503: components["responses"]["TemporarilyUnavailable"];
             504: components["responses"]["GatewayTimeout"];
@@ -746,77 +856,6 @@ export interface operations {
             default: components["responses"]["ServiceError"];
         };
     };
-    uploadFiles: {
-        parameters: {
-            query?: never;
-            header: {
-                /** @description HTTPS-origin интерфейса. В браузере устанавливается автоматически. */
-                Origin: components["parameters"]["Origin"];
-                "X-FSS-CSRF": components["parameters"]["CsrfHeader"];
-                /**
-                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
-                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
-                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
-                 */
-                "X-FSS-Session": components["parameters"]["SessionHeader"];
-                /**
-                 * @description Если заголовок отсутствует, filename содержит буквальное исходное имя.
-                 *     Значение percent-utf8 означает percent-кодирование UTF-8 как в encodeURIComponent.
-                 *     Сервер декодирует один раз и проверяет исходное имя и его длину в байтах.
-                 */
-                "X-FSS-Filename-Encoding"?: "percent-utf8";
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "multipart/form-data": {
-                    /** @description Каждая часть имеет имя files и имя файла в filename в кодировании, указанном заголовком. */
-                    files: string[];
-                };
-            };
-        };
-        responses: {
-            /**
-             * @description Все файлы опубликованы одной транзакцией. Метаданные следуют в порядке загрузки.
-             *     У каждого нового файла antivirusStatus равен not_scanned.
-             */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": (components["schemas"]["FileMeta"] & {
-                        /** @enum {string} */
-                        antivirusStatus?: "not_scanned";
-                    })[];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["CsrfRejected"];
-            /**
-             * @description quota_exceeded — превышена квота владельца по байтам или числу файлов.
-             *     session_changed — cookie указывает на другую действующую сессию. Партия не принята.
-             */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            413: components["responses"]["LimitExceeded"];
-            415: components["responses"]["UnsupportedMediaType"];
-            429: components["responses"]["RateLimited"];
-            502: components["responses"]["GatewayFailure"];
-            503: components["responses"]["TemporarilyUnavailable"];
-            504: components["responses"]["GatewayTimeout"];
-            default: components["responses"]["ServiceError"];
-        };
-    };
     deleteFiles: {
         parameters: {
             query?: never;
@@ -883,6 +922,254 @@ export interface operations {
             default: components["responses"]["ServiceError"];
         };
     };
+    listUploads: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
+                 */
+                "X-FSS-Session": components["parameters"]["SessionHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Сортировка по id по возрастанию. Пустой список передаётся как []. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Upload"][];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            409: components["responses"]["SessionChanged"];
+            502: components["responses"]["GatewayFailure"];
+            503: components["responses"]["TemporarilyUnavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            default: components["responses"]["ServiceError"];
+        };
+    };
+    createUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description HTTPS-origin интерфейса. В браузере устанавливается автоматически. */
+                Origin: components["parameters"]["Origin"];
+                "X-FSS-CSRF": components["parameters"]["CsrfHeader"];
+                /**
+                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
+                 */
+                "X-FSS-Session": components["parameters"]["SessionHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "fileName": "video.mp4",
+                 *       "fileSize": 214748364800,
+                 *       "fingerprint": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                 *     }
+                 */
+                "application/json": {
+                    /** @description Исходное имя. Длина в байтах UTF-8 не больше Session.filePolicy.maxFilenameBytes. */
+                    fileName: string;
+                    /** @description Не больше Session.filePolicy.maxFileBytes */
+                    fileSize: number;
+                    fingerprint: components["schemas"]["Fingerprint"];
+                };
+            };
+        };
+        responses: {
+            /** @description Загрузка создана. Для пустого файла в ответе есть file с метаданными опубликованного файла. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Upload"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["CsrfRejected"];
+            /**
+             * @description quota_exceeded — файл не помещается в квоту владельца по байтам или числу файлов.
+             *     session_changed — cookie указывает на другую действующую сессию.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            413: components["responses"]["LimitExceeded"];
+            415: components["responses"]["UnsupportedMediaType"];
+            502: components["responses"]["GatewayFailure"];
+            503: components["responses"]["TemporarilyUnavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            default: components["responses"]["ServiceError"];
+        };
+    };
+    getUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
+                 */
+                "X-FSS-Session": components["parameters"]["SessionHeader"];
+            };
+            path: {
+                id: components["schemas"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Состояние загрузки */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Upload"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["UploadNotFound"];
+            409: components["responses"]["SessionChanged"];
+            502: components["responses"]["GatewayFailure"];
+            503: components["responses"]["TemporarilyUnavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            default: components["responses"]["ServiceError"];
+        };
+    };
+    cancelUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description HTTPS-origin интерфейса. В браузере устанавливается автоматически. */
+                Origin: components["parameters"]["Origin"];
+                "X-FSS-CSRF": components["parameters"]["CsrfHeader"];
+                /**
+                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
+                 */
+                "X-FSS-Session": components["parameters"]["SessionHeader"];
+            };
+            path: {
+                id: components["schemas"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Загрузка отменена */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["CsrfRejected"];
+            404: components["responses"]["UploadNotFound"];
+            409: components["responses"]["SessionChanged"];
+            502: components["responses"]["GatewayFailure"];
+            503: components["responses"]["TemporarilyUnavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            default: components["responses"]["ServiceError"];
+        };
+    };
+    appendUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description HTTPS-origin интерфейса. В браузере устанавливается автоматически. */
+                Origin: components["parameters"]["Origin"];
+                "X-FSS-CSRF": components["parameters"]["CsrfHeader"];
+                /**
+                 * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
+                 *     значение даёт 400. Если действующая cookie относится к другой сессии, сервер возвращает
+                 *     409 session_changed. Недействительная cookie даёт 401 authentication_required.
+                 */
+                "X-FSS-Session": components["parameters"]["SessionHeader"];
+                "Upload-Offset": number;
+            };
+            path: {
+                id: components["schemas"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/offset+octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description Часть принята. Если файл опубликован, file содержит его метаданные с antivirusStatus not_scanned. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Upload"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["CsrfRejected"];
+            404: components["responses"]["UploadNotFound"];
+            /**
+             * @description offset_mismatch — Upload-Offset не совпадает с receivedBytes; клиент перечитывает GET /uploads/{id}.
+             *     upload_busy — для загрузки уже выполняется другой PATCH.
+             *     session_changed — cookie указывает на другую действующую сессию.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description length_required — нет Content-Length */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            413: components["responses"]["LimitExceeded"];
+            415: components["responses"]["UnsupportedMediaType"];
+            429: components["responses"]["RateLimited"];
+            502: components["responses"]["GatewayFailure"];
+            503: components["responses"]["TemporarilyUnavailable"];
+            504: components["responses"]["GatewayTimeout"];
+            default: components["responses"]["ServiceError"];
+        };
+    };
     downloadFile: {
         parameters: {
             query?: never;
@@ -904,7 +1191,21 @@ export interface operations {
                     "Content-Disposition"?: string;
                     /** @description Число исходных байтов */
                     "Content-Length"?: number;
+                    "Accept-Ranges"?: "bytes";
+                    /** @description Сильный валидатор неизменяемого содержимого файла */
+                    ETag?: string;
                     "X-Content-Type-Options"?: "nosniff";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Запрошенный диапазон байтов с теми же заголовками вложения */
+            206: {
+                headers: {
+                    /** @description bytes первый-последний/размер */
+                    "Content-Range"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -915,6 +1216,15 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             /** @description not_found — файл отсутствует, недоступен владельцу, скрыт или отсутствует на томе */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description range_not_satisfiable — диапазон начинается за концом файла; Content-Range содержит bytes *\/размер */
+            416: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -8,10 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"fss/internal/auth"
@@ -44,68 +44,33 @@ func checkUploadCommitLoss(t *testing.T, options Options, root string, principal
 				t.Fatal(err)
 			}
 			api := httpapi.New(service.Auth, service.Logger, origin, service.Policy, service.Register)
-			send := func(handler http.Handler, method, path, contentType string, body io.Reader) *httptest.ResponseRecorder {
-				req := httptest.NewRequest(method, path, body).WithContext(ctx)
-				req.Header.Set("Content-Type", contentType)
-				req.Header.Set("Origin", origin)
-				req.Header.Set("X-FSS-CSRF", "1")
-				req.Header.Set("X-FSS-Session", principal.SessionID)
+			send := func(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
 				req.Header.Set("X-Request-ID", requestID)
-				req.AddCookie(&http.Cookie{Name: "__Host-fss_session", Value: token})
 				response := httptest.NewRecorder()
 				handler.ServeHTTP(response, req)
 				return response
 			}
-			readFiles := func(response *httptest.ResponseRecorder, status int) []FileMeta {
+			list := func() []FileMeta {
 				t.Helper()
+				response := send(healthyAPI, fileTestRequest(ctx, principal, token, http.MethodGet, "/api/files", "", nil))
 				var metadata []FileMeta
-				if err := json.Unmarshal(response.Body.Bytes(), &metadata); response.Code != status || err != nil {
-					t.Fatalf("expected HTTP %d with files, got %d: %s", status, response.Code, response.Body)
+				if err := json.Unmarshal(response.Body.Bytes(), &metadata); response.Code != http.StatusOK || err != nil {
+					t.Fatalf("list: HTTP %d %s", response.Code, response.Body)
 				}
 				return metadata
 			}
-			countObjects := func() int {
-				t.Helper()
-				entries, err := os.ReadDir(root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				count := 0
-				for _, entry := range entries {
-					if entry.IsDir() {
-						count++
-					}
-				}
-				return count
-			}
 
-			previousObjects := countObjects()
-			previousFiles := len(readFiles(send(healthyAPI, http.MethodGet, "/api/files", "", nil), http.StatusOK))
-			names := []string{requestID + "-first.txt", requestID + "-second.txt"}
-			contents := []string{"first complete file\n", "second complete file\n"}
-			var body bytes.Buffer
-			writer := multipart.NewWriter(&body)
-			for i, name := range names {
-				part, err := writer.CreateFormFile("files", name)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(part, contents[i]); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := writer.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			response := send(api, http.MethodPost, "/api/files", writer.FormDataContentType(), &body)
+			previousFiles := len(list())
+			content := requestID + " complete file\n"
+			upload := fileTestCreate(t, ctx, healthyAPI, principal, token, requestID+".txt", len(content))
+			response := send(api, fileTestAppendRequest(ctx, principal, token, upload.ID, 0, strings.NewReader(content)))
 			fault.Check(t)
 			testfault.WaitForTransaction(t, options.Pool, principal.UserID)
-			var returned []FileMeta
 			if scenario.Committed && !scenario.ConfirmationLost {
-				returned = readFiles(response, http.StatusCreated)
-				if len(returned) != len(names) {
-					t.Fatal("confirmed publication did not return the full batch")
+				var result Upload
+				if err := json.Unmarshal(response.Body.Bytes(), &result); response.Code != http.StatusOK || err != nil ||
+					result.File == nil || result.File.ID != upload.ID || result.File.AntivirusStatus != "not_scanned" {
+					t.Fatalf("confirmed publication: HTTP %d %s", response.Code, response.Body)
 				}
 			} else {
 				wantCode := "service_unavailable"
@@ -117,100 +82,61 @@ func checkUploadCommitLoss(t *testing.T, options Options, root string, principal
 					err != nil || body["code"] != wantCode || body["requestId"] != requestID || body["message"] == "" {
 					t.Fatalf("expected HTTP 503 %s, got %d: %s", wantCode, response.Code, response.Body)
 				}
-			}
-			if len(response.Result().Cookies()) != 0 {
-				t.Fatal("upload changed the session cookie")
-			}
-
-			var audited int
-			if err := options.Pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events
-				WHERE request_id=$1 AND user_id=$2 AND operation='upload' AND result='published'
-				AND file_id IS NOT NULL AND batch_id IS NOT NULL`, requestID, principal.UserID).Scan(&audited); err != nil {
-				t.Fatal(err)
-			}
-			wantPublished := 0
-			if scenario.Committed {
-				wantPublished = len(names)
-			}
-			list := readFiles(send(healthyAPI, http.MethodGet, "/api/files", "", nil), http.StatusOK)
-			if audited != wantPublished || len(list) != previousFiles+wantPublished {
-				t.Fatalf("audit rows=%d, newly listed=%d, want both=%d", audited, len(list)-previousFiles, wantPublished)
-			}
-			if scenario.ConfirmationLost || !scenario.Committed {
+				var audited int
 				result, reason := "rejected", "service_unavailable"
 				if scenario.ConfirmationLost {
 					result, reason = "outcome_unknown", "operation_outcome_unknown"
 				}
 				if err := options.Pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events
 					WHERE request_id=$1 AND user_id=$2 AND operation='upload' AND result=$3 AND details->>'reason'=$4
-					AND batch_id IS NOT NULL`, requestID, principal.UserID, result, reason).Scan(&audited); err != nil || audited != 1 {
+					AND batch_id IS NOT NULL AND file_id=$5`, requestID, principal.UserID, result, reason, upload.ID).Scan(&audited); err != nil || audited != 1 {
 					t.Fatalf("audit rows for %s=%d: %v", result, audited, err)
 				}
 			}
-
-			wantStored := wantPublished
-			if scenario.ConfirmationLost {
-				wantStored = len(names)
-			}
-			rows, err := options.Pool.Query(ctx, `SELECT id, stored_file_name, ownership_token, state, reserved_bytes
-				FROM fss.file_metadata WHERE owner_id=$1 AND original_file_name=ANY($2) ORDER BY id`, principal.UserID, names)
-			if err != nil {
-				t.Fatal(err)
-			}
-			rowCount := 0
-			defer rows.Close()
-			for rows.Next() {
-				var id int64
-				var key, ownership, state string
-				var reserved int64
-				if err := rows.Scan(&id, &key, &ownership, &state, &reserved); err != nil {
-					t.Fatal(err)
-				}
-				if rowCount >= len(contents) || reserved != int64(len(contents[rowCount])) {
-					t.Fatalf("invalid stored batch, row=%d reserved=%d", rowCount, reserved)
-				}
-				stored, err := options.Storage.Read(key, ownership)
-				if err != nil {
-					t.Fatal(err)
-				}
-				raw, err := io.ReadAll(stored)
-				closeErr := stored.Close()
-				if err != nil || closeErr != nil || string(raw) != contents[rowCount] {
-					t.Fatalf("stored file bytes do not match at row %d: %v", rowCount, err)
-				}
-				download := send(healthyAPI, http.MethodGet, fmt.Sprintf("/api/files/%d/download", id), "", nil)
-				if scenario.Committed {
-					if state != "ready" || download.Code != http.StatusOK || download.Body.String() != contents[rowCount] {
-						t.Fatalf("committed file unavailable: state=%s status=%d", state, download.Code)
-					}
-					if returned != nil && (returned[rowCount].ID != id || returned[rowCount].FileName != names[rowCount] ||
-						returned[rowCount].FileSize != reserved || returned[rowCount].AntivirusStatus != "not_scanned") {
-						t.Fatalf("published file metadata does not match row %d", rowCount)
-					}
-					publishedIDs = append(publishedIDs, id)
-				} else if state != "pending" || download.Code != http.StatusNotFound {
-					t.Fatalf("uncommitted file was exposed: state=%s status=%d", state, download.Code)
-				}
-				rowCount++
-			}
-			if err := rows.Err(); err != nil {
-				t.Fatal(err)
-			}
-			if objects := countObjects() - previousObjects; rowCount != wantStored || objects != wantStored {
-				t.Fatalf("new rows=%d objects=%d, want both=%d", rowCount, objects, wantStored)
+			if len(response.Result().Cookies()) != 0 {
+				t.Fatal("upload changed the session cookie")
 			}
 
-			if scenario.ConfirmationLost && !scenario.Committed {
+			var state string
+			var received int64
+			if err := options.Pool.QueryRow(ctx, "SELECT state,received_bytes FROM fss.file_metadata WHERE id=$1", upload.ID).
+				Scan(&state, &received); err != nil || received != int64(len(content)) {
+				t.Fatalf("accepted bytes were not kept: state=%s received=%d err=%v", state, received, err)
+			}
+			wantState, wantListed := "pending", previousFiles
+			if scenario.Committed {
+				wantState, wantListed = "ready", previousFiles+1
+			}
+			if state != wantState || len(list()) != wantListed {
+				t.Fatalf("state=%s listed=%d, want %s and %d", state, len(list()), wantState, wantListed)
+			}
+
+			status := send(healthyAPI, fileTestRequest(ctx, principal, token, http.MethodGet, fmt.Sprintf("/api/uploads/%d", upload.ID), "", nil))
+			var current Upload
+			if err := json.Unmarshal(status.Body.Bytes(), &current); status.Code != http.StatusOK || err != nil ||
+				current.ReceivedBytes != int64(len(content)) || (current.File != nil) != scenario.Committed {
+				t.Fatalf("upload state after lost commit: HTTP %d %s", status.Code, status.Body)
+			}
+			if !scenario.Committed {
 				if err := healthy.reconcile(ctx); err != nil {
 					t.Fatal(err)
 				}
-				var remaining int
-				err := options.Pool.QueryRow(ctx, `SELECT count(*) FROM fss.file_metadata
-					WHERE owner_id=$1 AND original_file_name=ANY($2)`, principal.UserID, names).Scan(&remaining)
-				if err != nil || remaining != 0 || countObjects() != previousObjects {
-					t.Fatalf("reconciliation left uncommitted rows or bytes: rows=%d err=%v", remaining, err)
+				retried := fileTestAppend(t, ctx, healthyAPI, principal, token, upload.ID, int64(len(content)), "", http.StatusOK)
+				if retried.File == nil {
+					t.Fatal("retrying publication did not publish the complete upload")
 				}
 			}
+			download := send(healthyAPI, fileTestRequest(ctx, principal, token, http.MethodGet, fmt.Sprintf("/api/files/%d/download", upload.ID), "", nil))
+			if download.Code != http.StatusOK || download.Body.String() != content {
+				t.Fatalf("published bytes differ: HTTP %d", download.Code)
+			}
+			var published int
+			if err := options.Pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events
+				WHERE user_id=$1 AND operation='upload' AND result='published' AND file_id=$2`,
+				principal.UserID, upload.ID).Scan(&published); err != nil || published != 1 {
+				t.Fatalf("published audit rows=%d: %v", published, err)
+			}
+			publishedIDs = append(publishedIDs, upload.ID)
 		})
 	}
 

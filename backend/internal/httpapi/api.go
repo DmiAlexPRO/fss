@@ -156,7 +156,7 @@ func (api *API) middleware(next http.Handler) http.Handler {
 
 		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 			timeout := api.policy.RequestTimeout()
-			if r.Method == http.MethodPost && r.URL.Path == "/api/files" {
+			if r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/api/uploads/") {
 				timeout = api.policy.UploadTimeout()
 			}
 			ctx, cancel := context.WithDeadline(r.Context(), start.Add(timeout))
@@ -169,7 +169,7 @@ func (api *API) middleware(next http.Handler) http.Handler {
 			}
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") &&
-			(r.Method == http.MethodPost || r.Method == http.MethodDelete) &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodDelete) &&
 			(header(r, "Origin") != api.origin || header(r, "X-FSS-CSRF") != "1") {
 			WriteError(wrapped, r, http.StatusForbidden, "csrf_rejected", "Источник запроса отклонён")
 			return

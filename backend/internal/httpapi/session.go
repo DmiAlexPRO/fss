@@ -23,7 +23,13 @@ type session struct {
 }
 
 func (api *API) getSession(w http.ResponseWriter, r *http.Request) {
-	if p, ok := api.RequireSession(w, r, false); ok {
+	p, err := api.accounts.Authenticate(r.Context(), CookieToken(r))
+	switch {
+	case errors.Is(err, auth.ErrUnauthorized):
+		w.WriteHeader(http.StatusNoContent)
+	case err != nil:
+		api.writeAuthError(w, r, err)
+	default:
 		WriteJSON(w, http.StatusOK, session{p.SessionID, p.Login, api.policy})
 	}
 }

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import type { BrowserContext, Page, Route } from '@playwright/test'
-import type { FileMeta, FilePolicy, Session, StorageUsage } from '../src/api/client'
+import type { FileMeta, FilePolicy, Session, StorageUsage, Upload } from '../src/api/client'
 
 export const oldId = 'f5fbabda-d7c7-45ed-a549-d12eb48277db'
 export const newId = 'c6f67106-7337-4dba-87a4-9221ee4af591'
@@ -8,8 +8,8 @@ export const nonce = 'BbbZ3QuLQ0N8o8Y7hLA4KA'
 const policy: FilePolicy = {
   antivirusMode: 'disabled',
   maxFileBytes: 26_214_400,
-  maxBatchBytes: 104_857_600,
-  maxUploadFiles: 10,
+  uploadChunkBytes: 1_048_576,
+  uploadExpirySeconds: 604_800,
   maxDeleteIds: 100,
   quotaBytes: 2_147_483_648,
   quotaFiles: 1000,
@@ -50,6 +50,29 @@ export function file(
   }
 }
 
+type UploadRecord = Upload
+
+function publicUpload(upload: UploadRecord): Upload {
+  return { ...upload }
+}
+
+function publishIfComplete(
+  fixture: { files: FileMeta[]; uploads: UploadRecord[] },
+  upload: UploadRecord,
+) {
+  if (upload.receivedBytes !== upload.fileSize || upload.file) return
+  upload.file = {
+    id: upload.id,
+    fileName: upload.fileName,
+    fileSize: upload.fileSize,
+    mimeType: 'application/octet-stream',
+    uploadDate: '2026-11-27T12:00:00Z',
+    antivirusStatus: 'not_scanned',
+  }
+  fixture.files.unshift(upload.file)
+  fixture.uploads = fixture.uploads.filter((entry) => entry !== upload)
+}
+
 export function fixtureError(status: number, code: string, retryAfterSeconds?: number) {
   return { status, json: { code, message: code, requestId: 'fixture-request', retryAfterSeconds } }
 }
@@ -84,9 +107,13 @@ export async function mockApi(
   const fixture = {
     current: initial,
     files: [] as FileMeta[],
+    uploads: [] as UploadRecord[],
+    nextId: 100,
     storage: {
       usedBytes: 0,
       usedFiles: 0,
+      releasingBytes: 0,
+      releasingFiles: 0,
       quotaBytes: policy.quotaBytes,
       quotaFiles: policy.quotaFiles,
     } satisfies StorageUsage,
@@ -123,9 +150,7 @@ export async function mockApi(
     fixture.calls.push({ path, method, sessionId, csrf })
     if (await fixture.custom?.(route)) return
     if (path === '/api/session' && method === 'GET') {
-      await route.fulfill(
-        fixture.current ? { json: fixture.current } : fixtureError(401, 'authentication_required'),
-      )
+      await route.fulfill(fixture.current ? { json: fixture.current } : { status: 204 })
       return
     }
     if (path === '/api/session' && method === 'POST') {
@@ -152,6 +177,44 @@ export async function mockApi(
     }
     if (path === '/api/storage' && method === 'GET') {
       await route.fulfill({ json: fixture.storage })
+      return
+    }
+    if (path === '/api/uploads' && method === 'GET') {
+      await route.fulfill({ json: fixture.uploads.map(publicUpload) })
+      return
+    }
+    if (path === '/api/uploads' && method === 'POST') {
+      const body = request.postDataJSON() as {
+        fileName: string
+        fileSize: number
+        fingerprint: string
+      }
+      const upload = { id: fixture.nextId++, ...body, receivedBytes: 0 }
+      fixture.uploads.push(upload)
+      publishIfComplete(fixture, upload)
+      await route.fulfill({ status: 201, json: publicUpload(upload) })
+      return
+    }
+    const match = /^\/api\/uploads\/(\d+)$/.exec(path)
+    const upload = match && fixture.uploads.find((entry) => entry.id === Number(match[1]))
+    if (upload && method === 'GET') {
+      await route.fulfill({ json: publicUpload(upload) })
+      return
+    }
+    if (upload && method === 'DELETE') {
+      fixture.uploads = fixture.uploads.filter((entry) => entry !== upload)
+      await route.fulfill({ status: 204 })
+      return
+    }
+    if (upload && method === 'PATCH') {
+      if (Number(await request.headerValue('Upload-Offset')) !== upload.receivedBytes) {
+        await route.fulfill(fixtureError(409, 'offset_mismatch'))
+        return
+      }
+      const bytes = request.postDataBuffer() ?? Buffer.alloc(0)
+      upload.receivedBytes += bytes.length
+      publishIfComplete(fixture, upload)
+      await route.fulfill({ json: publicUpload(upload) })
       return
     }
     await route.fulfill(fixtureError(404, 'not_found'))

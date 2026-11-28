@@ -16,20 +16,13 @@ function isValidName(name: string, maxBytes: number) {
   )
 }
 
-export function validateBatch(files: Pick<File, 'name' | 'size'>[], policy: FilePolicy) {
-  if (files.length > policy.maxUploadFiles) {
-    return `В одной партии до ${policy.maxUploadFiles} файлов.`
-  }
-  let total = 0
-  for (const { name, size } of files) {
-    if (!isValidName(name, policy.maxFilenameBytes)) return `Недопустимое имя файла «${name}».`
-    if (size > policy.maxFileBytes) {
-      return `Файл «${name}» превышает ${formatBytes(policy.maxFileBytes)}.`
-    }
-    total += size
-  }
-  if (total > policy.maxBatchBytes) {
-    return `Размер партии превышает ${formatBytes(policy.maxBatchBytes)}.`
+export function validateFile(
+  { name, size }: Pick<File, 'name' | 'size'>,
+  policy: Pick<FilePolicy, 'maxFileBytes' | 'maxFilenameBytes'>,
+) {
+  if (!isValidName(name, policy.maxFilenameBytes)) return 'Недопустимое имя файла.'
+  if (size > policy.maxFileBytes) {
+    return `Размер ${formatBytes(size)} превышает допустимые ${formatBytes(policy.maxFileBytes)}.`
   }
 }
 

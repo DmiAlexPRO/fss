@@ -26,14 +26,3 @@ func TestUploadPreparationHasKnownOutcome(t *testing.T) {
 		t.Fatalf("preparation cannot publish: %d %s", w.Code, w.Body.String())
 	}
 }
-
-func TestMalformedMultipartPreservesBodyLimit(t *testing.T) {
-	s := &Service{Options: Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
-	r := httptest.NewRequest(http.MethodPost, "/api/files", nil)
-	w := httptest.NewRecorder()
-
-	s.multipartReadError(w, r, fmt.Errorf("multipart: %w", &http.MaxBytesError{Limit: 100}))
-	if w.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("body limit classified as syntax failure: %d", w.Code)
-	}
-}

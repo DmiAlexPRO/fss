@@ -165,16 +165,25 @@ test('real HTTPS Nginx and API serve the UI, files and own sessions', async ({ p
     .setInputFiles(
       names.map((name) => ({ name, mimeType: 'application/octet-stream', buffer: fixture })),
     )
-  const upload = page.waitForResponse(
-    (res) => res.url() === `${origin.origin}/api/files` && res.request().method() === 'POST',
-  )
+  const published: FileMeta[] = []
+  let sessionId = ''
+  page.on('response', async (res) => {
+    if (
+      res.request().method() !== 'PATCH' ||
+      !res.url().startsWith(`${origin.origin}/api/uploads/`)
+    ) {
+      return
+    }
+    sessionId = (await res.request().headerValue('X-FSS-Session')) ?? ''
+    const body: { file?: FileMeta } = await res.json()
+    if (res.ok() && body.file) published.push(body.file)
+  })
   await page.getByRole('button', { name: 'Загрузить', exact: true }).click()
-  const uploaded = await upload
-  expect(uploaded.status()).toBe(201)
-  const uploadedFiles: FileMeta[] = await uploaded.json()
-  expect(uploadedFiles.map((file) => file.fileName)).toEqual(names)
+  await expect(page.getByRole('list', { name: 'Загрузки' }).getByText(/^Загружен/)).toHaveCount(3)
+  await expect.poll(() => published.length).toBe(3)
+  const uploadedFiles = names.map((name) => published.find((file) => file.fileName === name)!)
+  expect(uploadedFiles.map((file) => file?.fileName)).toEqual(names)
   expect(uploadedFiles.map((file) => file.antivirusStatus)).toEqual(names.map(() => 'not_scanned'))
-  await expect(page.getByText('Файлы загружены.', { exact: false })).toBeVisible()
   const uploadedUsage = {
     ...baseline,
     usedBytes: baseline.usedBytes + fixture.length * names.length,
@@ -199,7 +208,6 @@ test('real HTTPS Nginx and API serve the UI, files and own sessions', async ({ p
 
   const removedCheck = page.getByRole('checkbox', { name: `Выбрать ${removedName}` })
   await removedCheck.check()
-  const sessionId = await uploaded.request().headerValue('X-FSS-Session')
   const removeStatus = await page.evaluate(
     async ({ fileId, sessionId }) =>
       (
@@ -213,7 +221,7 @@ test('real HTTPS Nginx and API serve the UI, files and own sessions', async ({ p
           body: JSON.stringify([fileId]),
         })
       ).status,
-    { fileId: uploadedFiles[0].id, sessionId: sessionId ?? '' },
+    { fileId: uploadedFiles[0].id, sessionId },
   )
   expect(removeStatus).toBe(200)
   const refused = page.waitForResponse(

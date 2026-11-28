@@ -50,7 +50,7 @@ test('bootstrap and authenticated requests use their runtime timeouts', async ({
   await expect(page.getByText('Пока нет файлов')).toBeVisible()
   await expect(page.getByRole('progressbar', { name: 'Заполнение хранилища' })).toBeVisible()
   const deadlines: unknown = await page.evaluate(() => Reflect.get(window, 'fssTestTimeouts'))
-  expect(deadlines).toEqual([52_000, 52_000, 52_000, 20_000, 20_000])
+  expect(deadlines).toEqual([52_000, 52_000, 52_000, 20_000, 20_000, 20_000])
 })
 
 test('usage comes from storage reservations and reports stale values or exceeded quotas', async ({
@@ -64,6 +64,8 @@ test('usage comes from storage reservations and reports stale values or exceeded
   fixture.storage = {
     usedBytes: 1024 ** 3,
     usedFiles: 8,
+    releasingBytes: 0,
+    releasingFiles: 0,
     quotaBytes: 2 * 1024 ** 3,
     quotaFiles: 25,
   }
@@ -84,7 +86,7 @@ test('usage comes from storage reservations and reports stale values or exceeded
     await expect(meter).toHaveCount(0)
     release.resolve()
     await expect(page.getByText('Пока нет файлов')).toBeVisible()
-    await expect(meter).toHaveAttribute('aria-valuetext', '50 %, 1 ГиБ из 2 ГиБ')
+    await expect(meter).toHaveAttribute('aria-valuetext', '50 %, 1 ГБ из 2 ГБ')
     await expect(page.getByText('8 из 25 файлов')).toBeVisible()
     await page.screenshot({ path: info.outputPath('storage-desktop.png') })
 
@@ -96,12 +98,12 @@ test('usage comes from storage reservations and reports stale values or exceeded
     const refresh = page.getByRole('button', { name: 'Обновить список' })
     await refresh.click()
     await expect(page.getByText('Не удалось обновить. Показаны последние данные.')).toBeVisible()
-    await expect(meter).toHaveAttribute('aria-valuetext', '50 %, 1 ГиБ из 2 ГиБ')
+    await expect(meter).toHaveAttribute('aria-valuetext', '50 %, 1 ГБ из 2 ГБ')
 
     fixture.custom = undefined
     fixture.storage = { ...fixture.storage, quotaBytes: 512 * 1024 ** 2, quotaFiles: 7 }
     await refresh.click()
-    await expect(meter).toHaveAttribute('aria-valuetext', '200 %, 1 ГиБ из 512 МиБ')
+    await expect(meter).toHaveAttribute('aria-valuetext', '200 %, 1 ГБ из 512 МБ')
     await expect(meter).toHaveAttribute('value', String(512 * 1024 ** 2))
     await expect(page.getByText('8 из 7 файлов')).toBeVisible()
     await expect(page.getByText('Показаны последние данные.', { exact: false })).toHaveCount(0)
@@ -133,9 +135,11 @@ test('file picker accepts any extension and an empty file without extension', as
   const batch = page.getByRole('list', { name: 'Файлы для загрузки' })
   await expect(batch.getByRole('listitem')).toHaveText(['opaque.custom', 'EMPTY'])
   await expect(uploadButton(page)).toBeEnabled()
+  await page.getByRole('button', { name: 'Убрать EMPTY из загрузки' }).click()
+  await expect(batch.getByRole('listitem')).toHaveText(['opaque.custom'])
 })
 
-test('upload accepts only 201 and replaces an initially delayed list under strict CSP', async ({
+test('chunked upload publishes the file and replaces an initially delayed list under strict CSP', async ({
   page,
   context,
 }, info) => {
@@ -143,29 +147,29 @@ test('upload accepts only 201 and replaces an initially delayed list under stric
   const fixture = await mockApi(context)
   const delayedList = deferred()
   const releaseList = deferred()
-  const delayedUpload = deferred()
-  const releaseUpload = deferred()
   let listCalls = 0
+  const chunks: {
+    offset: string | null
+    type: string | null
+    csrf: string | null
+    size: number
+  }[] = []
   fixture.custom = async (route) => {
     const request = route.request()
-    const method = request.method()
-    if (!request.url().endsWith('/api/files')) return false
-    if (method === 'GET' && ++listCalls === 1) {
-      delayedList.resolve()
-      await releaseList.promise
-      await route.fulfill({ json: [file(3, 'stale.txt')] }).catch(() => undefined)
-      return true
+    if (request.method() === 'PATCH') {
+      chunks.push({
+        offset: await request.headerValue('Upload-Offset'),
+        type: await request.headerValue('Content-Type'),
+        csrf: await request.headerValue('X-FSS-CSRF'),
+        size: request.postDataBuffer()?.length ?? 0,
+      })
+      return false
     }
-    if (method !== 'POST') return false
-    expect(await request.headerValue('X-FSS-Session')).toBe(oldId)
-    expect(await request.headerValue('X-FSS-CSRF')).toBe('1')
-    expect(await request.headerValue('Content-Type')).toMatch(/^multipart\/form-data; boundary=/)
-    expect(request.postData()).toContain('name="files"; filename="notes.txt"')
-    fixture.storage.usedFiles = 1
-    delayedUpload.resolve()
-    await releaseUpload.promise
-    fixture.files = [file(1, 'notes.txt', 'not_scanned')]
-    await route.fulfill({ status: 201, json: fixture.files })
+    if (!request.url().endsWith('/api/files') || request.method() !== 'GET') return false
+    if (++listCalls !== 1) return false
+    delayedList.resolve()
+    await releaseList.promise
+    await route.fulfill({ json: [file(3, 'stale.txt')] }).catch(() => undefined)
     return true
   }
   try {
@@ -173,19 +177,31 @@ test('upload accepts only 201 and replaces an initially delayed list under stric
     await delayedList.promise
     await expect(page.getByRole('main')).toBeFocused()
     await expect(page.getByText('Антивирусная проверка отключена', { exact: true })).toBeVisible()
-    await chooseFile(page)
+    await page.locator('input[type=file]').setInputFiles({
+      name: 'notes.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.alloc(2_500_000, 1),
+    })
     await uploadButton(page).click()
-    await delayedUpload.promise
-    await expect(page.getByText('1 из 1 000 файлов')).toBeVisible({ timeout: 10_000 })
-    await expect(page.getByText(/Передаём файлы…|Ждём ответа сервера…/)).toBeVisible()
-    await expect(page.getByText('Файлы загружены.', { exact: false })).toHaveCount(0)
-    await expect(page.getByRole('table').getByText('notes.txt')).toHaveCount(0)
-    releaseUpload.resolve()
-    await expect(page.getByText('Файлы загружены. Антивирусная проверка отключена.')).toBeVisible()
+    const queue = page.getByRole('list', { name: 'Загрузки' })
+    await expect(queue.getByText(/^Загружен/)).toBeVisible()
+    expect(chunks).toEqual([
+      { offset: '0', type: 'application/offset+octet-stream', csrf: '1', size: 1_048_576 },
+      { offset: '1048576', type: 'application/offset+octet-stream', csrf: '1', size: 1_048_576 },
+      { offset: '2097152', type: 'application/offset+octet-stream', csrf: '1', size: 402_848 },
+    ])
+    const created = fixture.calls.filter(
+      (call) => call.method === 'POST' && call.path === '/api/uploads',
+    )
+    expect(created).toHaveLength(1)
+    expect(created[0]).toMatchObject({ sessionId: oldId, csrf: '1' })
     await expect(page.getByText('Не проверен антивирусом')).toBeVisible()
-    expect(listCalls).toBe(2)
+    await expect(page.getByRole('table').getByText('application/octet-stream')).toBeVisible()
+    expect(listCalls).toBeGreaterThanOrEqual(2)
     releaseList.resolve()
     await expect(page.getByText('stale.txt')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Убрать завершённые' }).click()
+    await expect(queue).toHaveCount(0)
 
     const checkbox = page.getByRole('checkbox', { name: 'Выбрать notes.txt' })
     await checkbox.focus()
@@ -217,12 +233,11 @@ test('upload accepts only 201 and replaces an initially delayed list under stric
     await page.screenshot({ path: info.outputPath('workspace-desktop.png') })
     await page.setViewportSize({ width: 375, height: 780 })
     await expect(page.getByText('notes.txt', { exact: true })).toBeVisible()
-    await expect(page.getByText('200 КиБ', { exact: true })).toBeVisible()
+    await expect(page.getByText('2,4 МБ', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Скачать notes.txt' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
     await page.screenshot({ path: info.outputPath('workspace-mobile.png') })
   } finally {
-    releaseUpload.resolve()
     releaseList.resolve()
   }
 })
@@ -230,8 +245,17 @@ test('upload accepts only 201 and replaces an initially delayed list under stric
 test('a new file reported as scanned does not confirm an upload', async ({ page, context }) => {
   const fixture = await mockApi(context)
   fixture.custom = async (route) => {
-    if (route.request().method() !== 'POST') return false
-    await route.fulfill({ status: 201, json: [file(1, 'notes.txt', 'clean')] })
+    if (route.request().method() !== 'PATCH') return false
+    await route.fulfill({
+      json: {
+        id: 100,
+        fileName: 'notes.txt',
+        fileSize: 7,
+        receivedBytes: 7,
+        fingerprint: '0'.repeat(64),
+        file: file(100, 'notes.txt', 'clean'),
+      },
+    })
     return true
   }
   await page.goto('/')
@@ -239,23 +263,136 @@ test('a new file reported as scanned does not confirm an upload', async ({ page,
   await chooseFile(page)
   await uploadButton(page).click()
   await expect(page.getByText('Получен неожиданный ответ сервера.', { exact: false })).toBeVisible()
-  await expect(page.getByText('Файлы загружены.', { exact: false })).toHaveCount(0)
+  await expect(page.getByRole('table').getByText('notes.txt')).toHaveCount(0)
 })
 
-test('unknown upload and refresh attempts never replay a mutation; confirmed partial deletion survives a failed refresh', async ({
+test('an interrupted chunk resumes from the confirmed offset without a second upload', async ({
   page,
   context,
 }) => {
   const fixture = await mockApi(context)
-  fixture.files = [file(1, 'a.txt'), file(2, 'b.txt')]
-  fixture.storage.usedFiles = 2
+  let interrupted = false
+  fixture.custom = async (route) => {
+    const request = route.request()
+    if (request.method() !== 'PATCH' || interrupted) return false
+    interrupted = true
+    const upload = fixture.uploads[0]
+    upload.receivedBytes = 1000
+    await route.abort('connectionreset')
+    return true
+  }
+  await page.goto('/')
+  await expect(page.getByText('Пока нет файлов')).toBeVisible()
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'video.bin',
+    mimeType: 'application/octet-stream',
+    buffer: Buffer.alloc(5000, 7),
+  })
+  await uploadButton(page).click()
+  await expect(page.getByRole('list', { name: 'Загрузки' }).getByText(/^Загружен/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Скачать video.bin' })).toBeVisible()
+  const offsets = fixture.calls.filter((call) => call.method === 'PATCH')
+  expect(offsets).toHaveLength(2)
+  expect(
+    fixture.calls.filter((call) => call.method === 'POST' && call.path === '/api/uploads'),
+  ).toHaveLength(1)
+  expect(
+    fixture.calls.some((call) => call.method === 'GET' && call.path === '/api/uploads/100'),
+  ).toBe(true)
+  expect(fixture.files[0].fileSize).toBe(5000)
+})
+
+test('a reselected file continues an unfinished upload and an abandoned one can be cancelled', async ({
+  page,
+  context,
+}) => {
+  const fixture = await mockApi(context)
+  const content = Buffer.alloc(3000, 5)
+  await page.goto('/')
+  await expect(page.getByText('Пока нет файлов')).toBeVisible()
+  const lastModified = Date.UTC(2026, 10, 1)
+  await page.evaluate(
+    async ({ bytes, lastModified }) => {
+      const data = new Uint8Array(bytes)
+      const tail = new TextEncoder().encode(`\n${data.length}\n${lastModified}`)
+      const joined = new Uint8Array(data.length + tail.length)
+      joined.set(data)
+      joined.set(tail, data.length)
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', joined))
+      Reflect.set(
+        window,
+        'fssFingerprint',
+        Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join(''),
+      )
+    },
+    { bytes: Array.from(content), lastModified },
+  )
+  const fingerprint = String(await page.evaluate(() => Reflect.get(window, 'fssFingerprint')))
+  fixture.uploads = [
+    {
+      id: 7,
+      fileName: 'movie.mkv',
+      fileSize: 3000,
+      receivedBytes: 1200,
+      fingerprint,
+      expiresAt: '2026-12-04T12:00:00Z',
+    },
+    {
+      id: 8,
+      fileName: 'old.iso',
+      fileSize: 9000,
+      receivedBytes: 10,
+      fingerprint: 'a'.repeat(64),
+      expiresAt: '2026-12-04T12:00:00Z',
+    },
+  ]
+  await page.reload()
+  const pending = page.getByRole('list', { name: 'Незавершённые загрузки' })
+  await expect(pending.getByText('movie.mkv')).toBeVisible()
+  await expect(pending.getByText('old.iso')).toBeVisible()
+
+  await page.evaluate((lastModified) => {
+    const input = document.querySelector<HTMLInputElement>('input[type=file]')!
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([new Uint8Array(3000).fill(5)], 'movie.mkv', { lastModified }))
+    input.files = transfer.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, lastModified)
+  await uploadButton(page).click()
+  const queue = page.getByRole('list', { name: 'Загрузки' })
+  await expect(queue.getByText(/^Загружен/)).toBeVisible()
+  expect(
+    fixture.calls.filter((call) => call.method === 'POST' && call.path === '/api/uploads'),
+  ).toHaveLength(0)
+  const patches = fixture.calls.filter((call) => call.method === 'PATCH')
+  expect(patches).toHaveLength(1)
+  expect(fixture.files[0]).toMatchObject({ id: 7, fileSize: 3000 })
+
+  await pending.getByRole('button', { name: 'Отменить загрузку old.iso' }).click()
+  await page.getByRole('button', { name: 'Отменить загрузку', exact: true }).click()
+  await expect(pending).toHaveCount(0)
+  expect(
+    fixture.calls.some((call) => call.method === 'DELETE' && call.path === '/api/uploads/8'),
+  ).toBe(true)
+})
+
+test('an unknown deletion and refresh attempts never replay it; confirmed partial deletion survives a failed refresh', async ({
+  page,
+  context,
+}) => {
+  const fixture = await mockApi(context)
+  fixture.files = [file(1, 'a.txt'), file(2, 'b.txt'), file(3, 'c.txt')]
+  fixture.storage.usedFiles = 3
   let failList = false
+  let unknown = true
   fixture.custom = async (route) => {
     const request = route.request()
     if (!request.url().endsWith('/api/files')) return false
-    if (request.method() === 'POST') {
+    if (request.method() === 'DELETE' && unknown) {
+      unknown = false
+      expect(request.postDataJSON()).toEqual([3])
       failList = true
-      fixture.files.push(file(3, 'notes.txt'))
+      fixture.files = fixture.files.filter(({ id }) => id !== 3)
       fixture.storage.usedFiles = fixture.files.length
       await route.abort('connectionreset')
       return true
@@ -263,8 +400,16 @@ test('unknown upload and refresh attempts never replay a mutation; confirmed par
     if (request.method() === 'DELETE') {
       expect(request.postDataJSON()).toEqual([1, 2])
       failList = true
-      fixture.files = fixture.files.filter(({ id }) => id === 3)
-      fixture.storage.usedFiles = fixture.files.length
+      fixture.files = []
+      fixture.storage = {
+        ...fixture.storage,
+        releasingBytes: 204_800,
+        releasingFiles: 1,
+        usedFiles: 1,
+      }
+      setTimeout(() => {
+        fixture.storage = { ...fixture.storage, releasingBytes: 0, releasingFiles: 0, usedFiles: 0 }
+      }, 1500)
       await route.fulfill({ json: { deletedIds: [1], errors: [{ id: 2, code: 'not_found' }] } })
       return true
     }
@@ -276,33 +421,30 @@ test('unknown upload and refresh attempts never replay a mutation; confirmed par
 
   await page.goto('/')
   await expect(page.getByText('a.txt', { exact: true })).toBeVisible()
-  await expect(page.getByText('2 из 1 000 файлов')).toBeVisible()
-  await chooseFile(page)
-  await uploadButton(page).click()
+  await expect(page.getByText('3 из 1 000 файлов')).toBeVisible()
+  await page.getByRole('checkbox', { name: 'Выбрать c.txt' }).check()
+  await page.getByRole('button', { name: 'Удалить выбранные (1)' }).click()
+  await page.getByRole('button', { name: 'Удалить', exact: true }).click()
   await expect(
     page.getByText('Неизвестно, выполнилась ли операция.', { exact: false }),
   ).toBeVisible()
   await expect(page.getByText('Не удалось обновить список.', { exact: false })).toBeVisible()
-  await expect(page.getByText('3 из 1 000 файлов')).toBeVisible()
-  await expect(uploadButton(page)).toBeDisabled()
+  await expect(page.getByText('2 из 1 000 файлов')).toBeVisible()
   await page.getByRole('button', { name: 'Обновить список' }).click()
-  await expect(uploadButton(page)).toBeEnabled()
-  await expect(page.getByRole('button', { name: 'Скачать notes.txt' })).toBeVisible()
-  expect(
-    fixture.calls.filter((entry) => entry.method === 'POST' && entry.path === '/api/files'),
-  ).toHaveLength(1)
+  await expect(page.getByText('c.txt', { exact: true })).toHaveCount(0)
   await page.getByRole('checkbox', { name: 'Выбрать a.txt' }).check()
   await page.getByRole('checkbox', { name: 'Выбрать b.txt' }).check()
   await page.getByRole('button', { name: 'Удалить выбранные (2)' }).click()
   await page.getByRole('button', { name: 'Удалить', exact: true }).click()
   await expect(page.getByText('Удалено файлов: 1. Недоступно: 1.')).toBeVisible()
-  await expect(page.getByText('1 из 1 000 файлов')).toBeVisible()
-  await expect(page.getByText('Не удалось обновить список.', { exact: false })).toBeVisible()
-  expect(fixture.calls.filter((entry) => entry.method === 'DELETE')).toHaveLength(1)
+  await expect(page.getByText('Освобождаем', { exact: false })).toBeVisible()
+  await expect(page.getByText('Освобождаем', { exact: false })).toHaveCount(0, { timeout: 5_000 })
+  await expect(page.getByText('0 из 1 000 файлов')).toBeVisible()
+  expect(fixture.calls.filter((entry) => entry.method === 'DELETE')).toHaveLength(2)
 })
 
 for (const source of ['focus', 'manual']) {
-  test(`a foreground refresh waits for the post-upload read while replacing a ${source} read`, async ({
+  test(`a foreground refresh waits for the post-deletion read while replacing a ${source} read`, async ({
     page,
     context,
   }) => {
@@ -313,7 +455,7 @@ for (const source of ['focus', 'manual']) {
     let reads = 0
     fixture.custom = async (route) => {
       if (!route.request().url().endsWith('/api/files')) return false
-      if (route.request().method() === 'POST') {
+      if (route.request().method() === 'DELETE') {
         await route.abort('connectionreset')
         return true
       }
@@ -327,52 +469,39 @@ for (const source of ['focus', 'manual']) {
     }
 
     const cached = page.getByText('cached.txt', { exact: true })
+    const deleteButton = page.getByRole('button', { name: /^Удалить выбранные/ })
     try {
       await page.goto('/')
       await expect(cached).toBeVisible()
-      await chooseFile(page)
+      await page.getByRole('checkbox', { name: 'Выбрать cached.txt' }).check()
       if (source === 'focus') await page.evaluate(() => window.dispatchEvent(new Event('focus')))
       else await page.getByRole('button', { name: 'Обновить список' }).click()
       await started[0].promise
-      await uploadButton(page).click()
+      await deleteButton.click()
+      await page.getByRole('button', { name: 'Удалить', exact: true }).click()
       await started[1].promise
       const foreground = page.waitForResponse('**/api/session')
       await page.evaluate(() => window.dispatchEvent(new Event('focus')))
       await foreground
       await expect(cached).toBeVisible()
-      await expect(uploadButton(page)).toBeDisabled()
+      await expect(deleteButton).toBeDisabled()
       release[0].resolve()
       release[1].resolve()
       await expect(page.getByText('Не удалось обновить список.', { exact: false })).toBeVisible()
-      await expect(uploadButton(page)).toBeDisabled()
+      await expect(deleteButton).toBeDisabled()
       await expect(page.getByText('stale.txt')).toHaveCount(0)
       expect(reads).toBe(3)
       await page.getByRole('button', { name: 'Обновить список' }).click()
-      await expect(uploadButton(page)).toBeEnabled()
+      await expect(deleteButton).toBeEnabled()
     } finally {
       release.forEach((entry) => entry.resolve())
     }
   })
 }
 
-test('browser filenames round-trip through distinct multipart values', async ({
-  page,
-  context,
-}) => {
+test('browser filenames reach the server unchanged', async ({ page, context }) => {
   const fixture = await mockApi(context)
   const names = ['a"b', 'a%22b', `${'я'.repeat(127)}x`]
-  fixture.custom = async (route) => {
-    if (route.request().method() !== 'POST') return false
-    expect(await route.request().headerValue('X-FSS-Filename-Encoding')).toBe('percent-utf8')
-    const wireNames = Array.from(
-      (route.request().postData() ?? '').matchAll(/name="files"; filename="([^"]+)"/g),
-      (match) => match[1],
-    )
-    expect(wireNames).toEqual(['a%22b', 'a%2522b', `${'%D1%8F'.repeat(127)}x`])
-    fixture.files = wireNames.map((name, i) => file(i + 1, decodeURIComponent(name)))
-    await route.fulfill({ status: 201, json: fixture.files })
-    return true
-  }
   await page.goto('/')
   await expect(page.getByText('Пока нет файлов')).toBeVisible()
   await page
@@ -381,7 +510,10 @@ test('browser filenames round-trip through distinct multipart values', async ({
       names.map((name) => ({ name, mimeType: 'text/plain', buffer: Buffer.from('example') })),
     )
   await uploadButton(page).click()
-  for (const name of names) await expect(page.getByText(name, { exact: true })).toBeVisible()
+  for (const name of names) {
+    await expect(page.getByRole('button', { name: `Скачать ${name}` })).toBeVisible()
+  }
+  expect(fixture.files.map((entry) => entry.fileName).sort()).toEqual([...names].sort())
 })
 
 test('native downloads preserve selection on 404 and respect the rate-limit deadline', async ({
@@ -512,18 +644,17 @@ test('logout and in-place account changes clear previous files and abort their p
   const release = deferred()
   fixture.custom = async (route) => {
     const request = route.request()
-    if (request.url().endsWith('/api/files') && request.method() === 'POST') {
+    if (request.method() === 'PATCH') {
       delayed.resolve()
       await release.promise
-      await route
-        .fulfill({ status: 201, json: [file(1, 'old-account-only.txt')] })
-        .catch(() => undefined)
+      await route.fulfill(fixtureError(503, 'service_unavailable')).catch(() => undefined)
       return true
     }
     if (request.url().endsWith('/api/session') && request.method() === 'POST') {
       expect(request.postDataJSON().login).toBe('boris')
       fixture.current = user(newId, 'boris')
       fixture.files = [file(2, 'new-account-only.txt')]
+      fixture.uploads = []
       fixture.storage.usedBytes = 13 * 1024 ** 2
       await route.fulfill({ json: fixture.current })
       return true
@@ -533,10 +664,11 @@ test('logout and in-place account changes clear previous files and abort their p
   try {
     await page.goto('/')
     await expect(page.getByText('old-account-only.txt')).toBeVisible()
-    await expect(page.getByText('7 МиБ из 2 ГиБ')).toBeVisible()
+    await expect(page.getByText('7 МБ из 2 ГБ')).toBeVisible()
     await chooseFile(page, 'old-upload.txt')
     const aborted = page.waitForEvent('requestfailed', {
-      predicate: (request) => request.url().endsWith('/api/files') && request.method() === 'POST',
+      predicate: (request) =>
+        request.url().includes('/api/uploads/') && request.method() === 'PATCH',
     })
     await uploadButton(page).click()
     await delayed.promise
@@ -550,12 +682,11 @@ test('logout and in-place account changes clear previous files and abort their p
     await expect(second.getByText('new-account-only.txt')).toBeVisible()
     await page.bringToFront()
     await expect(page.getByText('new-account-only.txt')).toBeVisible()
-    await expect(page.getByText('13 МиБ из 2 ГиБ')).toBeVisible()
+    await expect(page.getByText('13 МБ из 2 ГБ')).toBeVisible()
     release.resolve()
     await expect(page.getByText('old-account-only.txt')).toHaveCount(0)
-    await expect(page.getByText('7 МиБ из 2 ГиБ')).toHaveCount(0)
+    await expect(page.getByText('7 МБ из 2 ГБ')).toHaveCount(0)
     await expect(page.getByText('old-upload.txt')).toHaveCount(0)
-    await expect(page.getByText('Файлы загружены.', { exact: false })).toHaveCount(0)
     const newReads = fixture.calls.filter(
       (call) => call.path === '/api/files' && call.sessionId === newId,
     )
@@ -653,7 +784,7 @@ test('a mismatched session header triggers a new session and never receives the 
   expect(
     fixture.calls
       .slice(before)
-      .filter(({ path }) => path !== '/api/storage')
+      .filter(({ path }) => path !== '/api/storage' && path !== '/api/uploads')
       .map(({ path, sessionId }) => [path, sessionId]),
   ).toEqual([
     ['/api/files', oldId],
@@ -662,13 +793,15 @@ test('a mismatched session header triggers a new session and never receives the 
   ])
 })
 
-test('Retry-After blocks uploads and releases the button without automatic replay', async ({
+test('Retry-After delays an upload step and then continues automatically', async ({
   page,
   context,
 }) => {
   const fixture = await mockApi(context)
+  let limited = false
   fixture.custom = async (route) => {
-    if (route.request().method() !== 'POST') return false
+    if (route.request().method() !== 'POST' || limited) return false
+    limited = true
     await route.fulfill({ ...fixtureError(429, 'rate_limited'), headers: { 'Retry-After': '2' } })
     return true
   }
@@ -676,8 +809,9 @@ test('Retry-After blocks uploads and releases the button without automatic repla
   await expect(page.getByText('Пока нет файлов')).toBeVisible()
   await chooseFile(page)
   await uploadButton(page).click()
-  await expect(page.getByText('Повтор доступен через', { exact: false })).toBeVisible()
-  await expect(uploadButton(page)).toBeDisabled()
-  await expect(uploadButton(page)).toBeEnabled()
-  expect(fixture.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+  await expect(page.getByText('Повторим автоматически', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Скачать notes.txt' })).toBeVisible()
+  expect(
+    fixture.calls.filter((call) => call.method === 'POST' && call.path === '/api/uploads'),
+  ).toHaveLength(2)
 })

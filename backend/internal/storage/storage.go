@@ -274,6 +274,14 @@ func (s *Store) SyncObject(key, token string) error {
 }
 
 func (s *Store) Read(key, token string) (*os.File, error) {
+	return s.openData(key, token, os.O_RDONLY)
+}
+
+func (s *Store) OpenData(key, token string) (*os.File, error) {
+	return s.openData(key, token, os.O_WRONLY)
+}
+
+func (s *Store) openData(key, token string, flag int) (*os.File, error) {
 	if err := s.check(key, token); err != nil {
 		return nil, err
 	}
@@ -284,7 +292,7 @@ func (s *Store) Read(key, token string) (*os.File, error) {
 	if !st.Mode().IsRegular() {
 		return nil, ErrOwnership
 	}
-	f, err := s.root.Open(key + "/data")
+	f, err := s.root.OpenFile(key+"/data", flag, 0)
 	if err != nil {
 		return nil, err
 	}

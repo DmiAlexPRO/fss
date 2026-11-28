@@ -11,11 +11,9 @@ import (
 	"io"
 	"log/slog"
 	"mime"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"net/textproto"
 	"os"
 	"path/filepath"
 	"slices"
@@ -169,25 +167,45 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		return rec
 	}
 
-	upload := func(who identity, names []string, contents []string) *httptest.ResponseRecorder {
-		var body bytes.Buffer
-		writer := multipart.NewWriter(&body)
-		for i, name := range names {
-			header := textproto.MIMEHeader{}
-			header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="files"; filename="%s"`, name))
-			header.Set("Content-Type", "image/jpeg")
-			part, e := writer.CreatePart(header)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if _, e = io.WriteString(part, contents[i]); e != nil {
-				t.Fatal(e)
-			}
-		}
-		if err := writer.Close(); err != nil {
+	createUpload := func(who identity, name string, size int) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]any{"fileName": name, "fileSize": size, "fingerprint": fileTestFingerprint})
+		if err != nil {
 			t.Fatal(err)
 		}
-		return request(who, "POST", "/api/files", writer.FormDataContentType(), body.Bytes())
+		return request(who, "POST", "/api/uploads", "application/json", body)
+	}
+	appendUpload := func(who identity, id, offset int64, content string) *httptest.ResponseRecorder {
+		req := fileTestAppendRequest(ctx, who.p, who.token, id, offset, strings.NewReader(content))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	upload := func(who identity, names []string, contents []string) *httptest.ResponseRecorder {
+		t.Helper()
+		var published []FileMeta
+		for i, name := range names {
+			created := createUpload(who, name, len(contents[i]))
+			if created.Code != http.StatusCreated {
+				return created
+			}
+			var state Upload
+			if err := json.Unmarshal(created.Body.Bytes(), &state); err != nil {
+				t.Fatal(err)
+			}
+			if state.File == nil {
+				appended := appendUpload(who, state.ID, 0, contents[i])
+				if appended.Code != http.StatusOK {
+					return appended
+				}
+				if err := json.Unmarshal(appended.Body.Bytes(), &state); err != nil || state.File == nil {
+					t.Fatalf("complete upload not published: %s (%v)", appended.Body, err)
+				}
+			}
+			published = append(published, *state.File)
+		}
+		rec := httptest.NewRecorder()
+		httpapi.WriteJSON(rec, http.StatusCreated, published)
+		return rec
 	}
 	expect := func(response *httptest.ResponseRecorder, status int) {
 		t.Helper()
@@ -217,11 +235,14 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		return files
 	}
 
-	wantUsage := func(who identity, bytes, files int64) {
+	wantUsage := func(who identity, bytes, files int64, releasing ...int64) {
 		t.Helper()
 		response := request(who, "GET", "/api/storage", "", nil)
 		expect(response, 200)
-		want := storageUsage{bytes, files, service.Policy.QuotaBytes, service.Policy.QuotaFiles}
+		want := storageUsage{bytes, files, 0, 0, service.Policy.QuotaBytes, service.Policy.QuotaFiles}
+		if len(releasing) == 2 {
+			want.ReleasingBytes, want.ReleasingFiles = releasing[0], releasing[1]
+		}
 		var usage storageUsage
 		if err := json.Unmarshal(response.Body.Bytes(), &usage); err != nil ||
 			usage != want || response.Header().Get("Cache-Control") != "no-store" {
@@ -254,9 +275,9 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	}
 	var publishedAudit int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events
-		WHERE request_id=$1 AND user_id=$2 AND operation='upload' AND result='published'
+		WHERE request_id<>'' AND user_id=$1 AND operation='upload' AND result='published' AND file_id=ANY($2)
 		AND details->>'antivirusMode'='disabled' AND details->>'antivirusStatus'='not_scanned'`,
-		first.Header().Get("X-Request-ID"), alice.p.UserID).Scan(&publishedAudit); err != nil || publishedAudit != len(files) {
+		alice.p.UserID, []int64{files[0].ID, files[1].ID}).Scan(&publishedAudit); err != nil || publishedAudit != len(files) {
 		t.Fatalf("published upload audit count=%d: %v", publishedAudit, err)
 	}
 	lastSeen := func() time.Time {
@@ -334,6 +355,31 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		}
 		formatIDs = append(formatIDs, meta.ID)
 	}
+	ranged := httptest.NewRequest("GET", fmt.Sprintf("/api/files/%d/download", metadata[4].ID), nil)
+	ranged.Header.Set("Range", "bytes=2-7")
+	ranged.AddCookie(&http.Cookie{Name: "__Host-fss_session", Value: alice.token})
+	partial := httptest.NewRecorder()
+	handler.ServeHTTP(partial, ranged)
+	wantRange := fixtures[4].content[2:8]
+	if partial.Code != http.StatusPartialContent || partial.Body.String() != wantRange ||
+		partial.Header().Get("Content-Range") != fmt.Sprintf("bytes 2-7/%d", len(fixtures[4].content)) ||
+		partial.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("range download: %d %q %v", partial.Code, partial.Body.String(), partial.Header())
+	}
+	ranged.Header.Set("If-Range", `"stale"`)
+	full := httptest.NewRecorder()
+	handler.ServeHTTP(full, ranged)
+	if full.Code != http.StatusOK || full.Body.String() != fixtures[4].content {
+		t.Fatalf("stale If-Range must return the whole file: %d", full.Code)
+	}
+	ranged.Header.Del("If-Range")
+	ranged.Header.Set("Range", "bytes=4096-")
+	outside := httptest.NewRecorder()
+	handler.ServeHTTP(outside, ranged)
+	if outside.Code != http.StatusRequestedRangeNotSatisfiable ||
+		outside.Header().Get("Content-Range") != fmt.Sprintf("bytes */%d", len(fixtures[4].content)) {
+		t.Fatalf("unsatisfiable range: %d %v", outside.Code, outside.Header())
+	}
 
 	rawIDs, _ := json.Marshal(formatIDs)
 	expect(request(alice, "DELETE", "/api/files", "application/json", rawIDs), 200)
@@ -386,29 +432,92 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unsupported := request(alice, "POST", "/api/files", "application/octet-stream", nil)
+	unsupported := request(alice, "POST", "/api/uploads", "application/octet-stream", nil)
 	expect(unsupported, 415)
 	checkRejected(unsupported, alice, "unsupported_media_type", false, false)
-	invalidName := upload(alice, []string{"okay.txt", "../../../escape.txt"}, []string{"not published", "bad"})
+	invalidName := createUpload(alice, "../../../escape.txt", 3)
 	expect(invalidName, 400)
-	checkRejected(invalidName, alice, "invalid_filename", true, false)
-	for _, malformed := range []string{"garbage", "--bad\r\ninvalid part header\r\n\r\nbody\r\n--bad--\r\n"} {
-		expect(request(alice, "POST", "/api/files", "multipart/form-data; boundary=bad", []byte(malformed)), 400)
+	checkRejected(invalidName, alice, "invalid_filename", false, false)
+	for _, malformed := range []string{"garbage", `{"fileName":"a.txt","fileSize":1}`, `{"fileName":"a.txt","fileSize":-1,"fingerprint":"` + fileTestFingerprint + `"}`} {
+		expect(request(alice, "POST", "/api/uploads", "application/json", []byte(malformed)), 400)
 	}
-	const incomplete = "--bad\r\nContent-Disposition: form-data; name=\"files\"; filename=\"interrupted.txt\"\r\n\r\nbody"
-	interrupted := request(alice, "POST", "/api/files", "multipart/form-data; boundary=bad", []byte(incomplete))
+
+	const resumed = "interrupted and resumed content"
+	started := createUpload(alice, "interrupted.txt", len(resumed))
+	expect(started, 201)
+	var interruptedUpload Upload
+	if err := json.Unmarshal(started.Body.Bytes(), &interruptedUpload); err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	cut := fileBodyReaderFunc(func(p []byte) (int, error) {
+		if sent >= 11 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		n := copy(p, resumed[sent:11])
+		sent += n
+		return n, nil
+	})
+	cutRequest := fileTestAppendRequest(ctx, alice.p, alice.token, interruptedUpload.ID, 0, cut)
+	cutRequest.ContentLength = int64(len(resumed))
+	interrupted := httptest.NewRecorder()
+	handler.ServeHTTP(interrupted, cutRequest)
 	expect(interrupted, 400)
 	checkRejected(interrupted, alice, "invalid_request", true, true)
+	if received := fileTestReceived(t, ctx, pool, root, interruptedUpload.ID); received != 11 {
+		t.Fatalf("interrupted part kept %d bytes, want 11", received)
+	}
+	listedUploads := request(alice, "GET", "/api/uploads", "", nil)
+	expect(listedUploads, 200)
+	var pendingUploads []Upload
+	if err := json.Unmarshal(listedUploads.Body.Bytes(), &pendingUploads); err != nil ||
+		len(pendingUploads) != 1 || pendingUploads[0].ReceivedBytes != 11 || pendingUploads[0].Fingerprint != fileTestFingerprint {
+		t.Fatalf("pending uploads: %s (%v)", listedUploads.Body, err)
+	}
+	bobUploads := request(bob, "GET", "/api/uploads", "", nil)
+	expect(bobUploads, 200)
+	if strings.TrimSpace(bobUploads.Body.String()) != "[]" {
+		t.Fatalf("another owner sees the upload: %s", bobUploads.Body)
+	}
+	expect(appendUpload(bob, interruptedUpload.ID, 11, resumed[11:]), 404)
+	expect(request(bob, "DELETE", fmt.Sprintf("/api/uploads/%d", interruptedUpload.ID), "", nil), 404)
+	expect(appendUpload(alice, interruptedUpload.ID, 0, resumed), 409)
+	expect(appendUpload(alice, interruptedUpload.ID, 11, resumed[11:]+"extra"), 413)
+	completed := appendUpload(alice, interruptedUpload.ID, 11, resumed[11:])
+	expect(completed, 200)
+	if err := json.Unmarshal(completed.Body.Bytes(), &interruptedUpload); err != nil || interruptedUpload.File == nil {
+		t.Fatalf("resumed upload was not published: %s", completed.Body)
+	}
+	resumedDownload := request(alice, "GET", fmt.Sprintf("/api/files/%d/download", interruptedUpload.ID), "", nil)
+	expect(resumedDownload, 200)
+	if resumedDownload.Body.String() != resumed {
+		t.Fatal("resumed bytes differ")
+	}
+	expect(appendUpload(alice, interruptedUpload.ID, int64(len(resumed)), ""), 404)
+	expect(request(alice, "DELETE", "/api/files", "application/json", fmt.Appendf(nil, "[%d]", interruptedUpload.ID)), 200)
+
+	cancelled := createUpload(alice, "cancelled.txt", 5)
+	expect(cancelled, 201)
+	var cancelledUpload Upload
+	if err := json.Unmarshal(cancelled.Body.Bytes(), &cancelledUpload); err != nil {
+		t.Fatal(err)
+	}
+	expect(appendUpload(alice, cancelledUpload.ID, 0, "ab"), 200)
+	expect(request(alice, "DELETE", fmt.Sprintf("/api/uploads/%d", cancelledUpload.ID), "", nil), 204)
+	expect(appendUpload(alice, cancelledUpload.ID, 2, "cde"), 404)
+	if err = service.cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	service.Policy.MaxFileBytes = 8
-	oversize := upload(alice, []string{"okay", "too-large"}, []string{"first", "123456789"})
+	oversize := createUpload(alice, "too-large", 9)
 	service.Policy.MaxFileBytes = policy.MaxFileBytes
 	expect(oversize, 413)
-	checkRejected(oversize, alice, "limit_exceeded", true, true)
+	checkRejected(oversize, alice, "limit_exceeded", false, false)
 	listed := request(alice, "GET", "/api/files", "", nil)
 	expect(listed, 200)
 	if len(decode(listed)) != 2 {
-		t.Fatal("partial batch published")
+		t.Fatal("unexpected published files")
 	}
 	var count int
 	if err = pool.QueryRow(ctx, "SELECT count(*) FROM fss.file_metadata WHERE state<>'ready'").Scan(&count); err != nil || count != 0 {
@@ -419,13 +528,14 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(after) != len(before) {
-		t.Fatalf("failed batch changed object count from %d to %d", len(before), len(after))
+		t.Fatalf("rejected or cancelled uploads changed object count from %d to %d", len(before), len(after))
 	}
 
 	stale := bob
 	stale.p.SessionID = alice.p.SessionID
 	expect(request(stale, "GET", "/api/files", "", nil), 409)
 	expect(request(stale, "GET", "/api/storage", "", nil), 409)
+	expect(request(stale, "GET", "/api/uploads", "", nil), 409)
 
 	other := upload(bob, []string{"other.txt"}, []string{"other"})
 	expect(other, 201)
@@ -435,7 +545,7 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		defer service.cleanupMu.Unlock()
 		body := []byte(fmt.Sprintf("[%d,%d]", files[0].ID, otherID))
 		response := request(alice, "DELETE", "/api/files", "application/json", body)
-		wantUsage(alice, 11, 2)
+		wantUsage(alice, 11, 2, 5, 1)
 		wantUsage(bob, 5, 1)
 		return response
 	}()
@@ -517,8 +627,8 @@ func TestFileLifecycleIntegration(t *testing.T) {
 			var audited int
 			if err := pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events
 				WHERE user_id=$1 AND operation='upload' AND result='rejected' AND details->>'reason'='quota_exceeded'
-				AND request_id<>'' AND batch_id IS NOT NULL AND (file_id IS NOT NULL)=$2`,
-				first.p.UserID, quota.name == "bytes").Scan(&audited); err != nil || audited != 1 {
+				AND request_id<>'' AND batch_id IS NOT NULL AND file_id IS NULL`,
+				first.p.UserID).Scan(&audited); err != nil || audited != 1 {
 				t.Fatalf("quota rejection audit count=%d: %v", audited, err)
 			}
 		})
@@ -527,51 +637,60 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	service.Policy.QuotaFiles = policy.QuotaFiles
 
 	revoked := create("revokedupload")
-	body, typ := fileTestMultipart(t, true, "not published")
-	revokeAtEnd := fileBodyReaderFunc(func([]byte) (int, error) {
-		var received bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM fss.file_metadata
-			WHERE owner_id=$1 AND state='pending' AND antivirus_status='not_scanned')`, revoked.p.UserID).Scan(&received); err != nil || !received {
-			t.Fatalf("expected finalized content before publication: received=%t, err=%v", received, err)
+	revokedCreated := createUpload(revoked, "revoked.txt", len("not published"))
+	expect(revokedCreated, 201)
+	var revokedUpload Upload
+	if err := json.Unmarshal(revokedCreated.Body.Bytes(), &revokedUpload); err != nil {
+		t.Fatal(err)
+	}
+	revokedLast := false
+	revokeBeforeLastByte := fileBodyReaderFunc(func(p []byte) (int, error) {
+		if revokedLast {
+			return 0, io.EOF
 		}
 		if err := auth.ManageAccount(ctx, operator, "disable", revoked.p.Login, "disable-fixture", nil, ""); err != nil {
 			t.Fatal(err)
 		}
-		return 0, io.EOF
+		revokedLast = true
+		return copy(p, "d"), nil
 	})
-	revokedRequest := fileTestRequest(ctx, revoked.p, revoked.token, "POST", "/api/files", typ, io.MultiReader(body, revokeAtEnd))
+	revokedRequest := fileTestAppendRequest(ctx, revoked.p, revoked.token, revokedUpload.ID, 0,
+		io.MultiReader(strings.NewReader("not publishe"), revokeBeforeLastByte))
+	revokedRequest.ContentLength = int64(len("not published"))
 	fileTestCall(t, handler, revokedRequest, 401)
+	var revokedState string
+	if err := pool.QueryRow(ctx, "SELECT state FROM fss.file_metadata WHERE id=$1", revokedUpload.ID).Scan(&revokedState); err != nil ||
+		revokedState != "pending" {
+		t.Fatalf("disabled owner published a file: %s %v", revokedState, err)
+	}
 
-	pendingBatch, pendingRequest := storage.RandomUUID(), storage.RandomKey()
-	obj, err := service.reserveObject(ctx, alice.p, pendingBatch, "pending.txt")
-	if err != nil {
-		t.Fatal(err)
+	pendingRequest := storage.RandomKey()
+	expired := fileTestReserve(t, ctx, service, alice.p, "expired.txt", 7)
+	active := fileTestReserve(t, ctx, service, alice.p, "active.txt", 7)
+	for _, obj := range []object{expired, active} {
+		if err = service.prepareObject(ctx, alice.p, obj); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err = store.CreateObject(obj.Key, obj.Token); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = pool.Exec(ctx, "UPDATE fss.file_metadata SET disk_stage='owned',operation_request_id=$2 WHERE id=$1", obj.ID, pendingRequest); err != nil {
-		t.Fatal(err)
-	}
-	f, err := store.CreateData(obj.Key, obj.Token)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = f.WriteString("pending")
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+	if _, err = pool.Exec(ctx, `UPDATE fss.file_metadata SET operation_request_id=$2,upload_expires_at=statement_timestamp()-interval '1 second'
+		WHERE id=$1`, expired.ID, pendingRequest); err != nil {
 		t.Fatal(err)
 	}
 	if err = service.reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.Read(obj.Key, obj.Token); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("pending bytes survived: %v", err)
+	if _, err = store.Read(expired.Key, expired.Token); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired upload bytes survived: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM fss.audit_events WHERE request_id=$1 AND user_id=$2 AND batch_id=$3
-		AND operation='upload' AND result='interrupted'`, pendingRequest, alice.p.UserID, pendingBatch).
+		AND operation='upload' AND result='interrupted' AND details->>'reason'='expired'`, pendingRequest, alice.p.UserID, expired.Batch).
 		Scan(&count); err != nil || count != 1 {
-		t.Fatalf("interrupted upload audit rows=%d: %v", count, err)
+		t.Fatalf("expired upload audit rows=%d: %v", count, err)
 	}
+	if _, err = store.Read(active.Key, active.Token); err != nil {
+		t.Fatalf("an unexpired upload must stay resumable: %v", err)
+	}
+	expect(request(alice, "DELETE", fmt.Sprintf("/api/uploads/%d", active.ID), "", nil), 204)
 	expect(request(alice, "GET", fmt.Sprintf("/api/files/%d/download", files[1].ID), "", nil), 200)
 
 	fenceOwner := create("fence-" + storage.RandomKey())
@@ -695,7 +814,7 @@ func checkRecoveryPlans(t *testing.T, pool *pgxpool.Pool, owner int64) {
 		query, index string
 		args         []any
 	}{
-		{pendingBatches, "file_metadata_pending_batches_idx", nil},
+		{pendingBatches, "file_metadata_", nil},
 		{cleanupBatch, "file_metadata_deleting_ids_idx", []any{int64(0), int64(9007199254740991)}},
 		{"SELECT COALESCE(max(id),0) FROM fss.file_metadata WHERE state='deleting'", "file_metadata_deleting_ids_idx", nil},
 	} {

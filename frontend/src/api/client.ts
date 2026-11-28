@@ -7,14 +7,16 @@ export type Session = components['schemas']['Session']
 export type SessionSummary = components['schemas']['SessionSummary']
 export type Revocation = operations['revokeSessions']['requestBody']['content']['application/json']
 export type DeleteResult = components['schemas']['DeleteResult']
+export type Upload = components['schemas']['Upload']
+export type NewUpload = operations['createUpload']['requestBody']['content']['application/json']
 export type RevocationResult = components['schemas']['SessionRevocationResult']
 
 const sessionPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const maxOperationSeconds = 86_400
 const policyLimits = [
   'maxFileBytes',
-  'maxBatchBytes',
-  'maxUploadFiles',
+  'uploadChunkBytes',
+  'uploadExpirySeconds',
   'maxDeleteIds',
   'quotaBytes',
   'quotaFiles',
@@ -69,20 +71,42 @@ function isSession(value: unknown): value is Session {
   )
 }
 
-function isFileList(value: unknown): value is FileMeta[] {
+function isFile(file: unknown): file is FileMeta {
   return (
-    Array.isArray(value) &&
-    value.every(
-      (file: unknown) =>
-        record(file) &&
-        safeInteger(file.id) &&
-        safeInteger(file.fileSize, 0) &&
-        typeof file.fileName === 'string' &&
-        typeof file.mimeType === 'string' &&
-        isDate(file.uploadDate) &&
-        (file.antivirusStatus === 'clean' || file.antivirusStatus === 'not_scanned'),
-    )
+    record(file) &&
+    safeInteger(file.id) &&
+    safeInteger(file.fileSize, 0) &&
+    typeof file.fileName === 'string' &&
+    typeof file.mimeType === 'string' &&
+    isDate(file.uploadDate) &&
+    (file.antivirusStatus === 'clean' || file.antivirusStatus === 'not_scanned')
   )
+}
+
+function isFileList(value: unknown): value is FileMeta[] {
+  return Array.isArray(value) && value.every(isFile)
+}
+
+function isUpload(value: unknown): value is Upload {
+  return (
+    record(value) &&
+    safeInteger(value.id) &&
+    typeof value.fileName === 'string' &&
+    safeInteger(value.fileSize, 0) &&
+    safeInteger(value.receivedBytes, 0) &&
+    value.receivedBytes <= value.fileSize &&
+    typeof value.fingerprint === 'string' &&
+    (value.expiresAt === undefined || isDate(value.expiresAt)) &&
+    (value.file === undefined ||
+      (isFile(value.file) &&
+        value.file.id === value.id &&
+        value.file.antivirusStatus === 'not_scanned' &&
+        value.receivedBytes === value.fileSize))
+  )
+}
+
+function isUploadList(value: unknown): value is Upload[] {
+  return Array.isArray(value) && value.every(isUpload)
 }
 
 function isSessionList(value: unknown): value is SessionSummary[] {
@@ -105,6 +129,8 @@ function isStorageUsage(value: unknown): value is StorageUsage {
     record(value) &&
     safeInteger(value.usedBytes, 0) &&
     safeInteger(value.usedFiles, 0) &&
+    safeInteger(value.releasingBytes, 0) &&
+    safeInteger(value.releasingFiles, 0) &&
     safeInteger(value.quotaBytes) &&
     safeInteger(value.quotaFiles)
   )
@@ -155,10 +181,12 @@ const messages: Record<string, string> = {
   session_changed: 'Сессия изменилась. Проверьте текущий аккаунт.',
   invalid_request: 'Проверьте введённые данные.',
   csrf_rejected: 'Сервер отклонил проверку источника запроса.',
-  limit_exceeded: 'Превышен допустимый размер или количество элементов.',
+  limit_exceeded: 'Загрузка невозможна: превышен допустимый размер файла.',
   unsupported_media_type: 'Сервер отклонил формат запроса.',
-  quota_exceeded: 'Достигнут лимит личного хранилища.',
-  invalid_filename: 'В партии есть файл с недопустимым именем.',
+  quota_exceeded: 'Загрузка невозможна: для файлов не хватит места в хранилище.',
+  invalid_filename: 'Недопустимое имя файла.',
+  offset_mismatch: 'Сервер принял другой объём файла.',
+  upload_busy: 'Эта загрузка уже выполняется в другой вкладке.',
   not_found: 'Файл недоступен.',
   storage_unavailable: 'Хранилище временно недоступно.',
   service_unavailable: 'Сервис временно недоступен.',
@@ -234,7 +262,7 @@ export function downloadFailure(text: string) {
 async function request<T>(
   path: string,
   method: 'GET' | 'POST' | 'DELETE',
-  expected: number,
+  expected: number | readonly number[],
   sessionId: string | undefined,
   body: unknown,
   validate: (value: unknown) => value is T,
@@ -265,7 +293,11 @@ async function request<T>(
     signal?.throwIfAborted()
     throw networkError()
   }
-  if (response.status !== expected) {
+  if (
+    typeof expected === 'number'
+      ? response.status !== expected
+      : !expected.includes(response.status)
+  ) {
     throw apiError(response.status, data, (name) => response.headers.get(name))
   }
   if (!validate(data))
@@ -275,7 +307,15 @@ async function request<T>(
 
 export const api = {
   session: (signal?: AbortSignal) =>
-    request('/session', 'GET', 200, undefined, undefined, isSession, signal),
+    request(
+      '/session',
+      'GET',
+      [200, 204],
+      undefined,
+      undefined,
+      (value): value is Session | undefined => value === undefined || isSession(value),
+      signal,
+    ),
   signIn: (login: string, password: string) =>
     request('/session', 'POST', 200, undefined, { login, password }, isSession),
   signOut: (id: string, timeoutSeconds: number) =>
@@ -308,40 +348,48 @@ export const api = {
     request('/storage', 'GET', 200, id, undefined, isStorageUsage, signal, timeoutSeconds),
   deleteFiles: (id: string, ids: number[], signal: AbortSignal, timeoutSeconds: number) =>
     request('/files', 'DELETE', 200, id, ids, isDeleteResult, signal, timeoutSeconds),
+  uploads: (id: string, signal: AbortSignal, timeoutSeconds: number) =>
+    request('/uploads', 'GET', 200, id, undefined, isUploadList, signal, timeoutSeconds),
+  createUpload: (id: string, body: NewUpload, signal: AbortSignal, timeoutSeconds: number) =>
+    request('/uploads', 'POST', 201, id, body, isUpload, signal, timeoutSeconds),
+  upload: (id: string, uploadId: number, signal: AbortSignal, timeoutSeconds: number) =>
+    request(`/uploads/${uploadId}`, 'GET', 200, id, undefined, isUpload, signal, timeoutSeconds),
+  cancelUpload: (id: string, uploadId: number, timeoutSeconds: number) =>
+    request(
+      `/uploads/${uploadId}`,
+      'DELETE',
+      204,
+      id,
+      undefined,
+      (value): value is undefined => value === undefined,
+      undefined,
+      timeoutSeconds,
+    ),
 }
 
-export type UploadProgress = { kind: 'sending'; percent?: number } | { kind: 'waiting' }
-
-export function uploadFiles(
+export function sendChunk(
   id: string,
-  files: File[],
+  uploadId: number,
+  offset: number,
+  body: Blob,
   signal: AbortSignal,
   timeoutSeconds: number,
-  onProgress: (progress: UploadProgress) => void,
-): Promise<FileMeta[]> {
+  onProgress: (loaded: number) => void,
+): Promise<Upload> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted()
-    const body = new FormData()
-    for (const file of files) body.append('files', file, encodeURIComponent(file.name))
     const xhr = new XMLHttpRequest()
     const abort = () => xhr.abort()
     const failure = () => reject(networkError())
-    xhr.open('POST', '/api/files')
+    xhr.open('PATCH', `/api/uploads/${uploadId}`)
     xhr.timeout = clientTimeout(timeoutSeconds)
     xhr.setRequestHeader('Accept', 'application/json')
+    xhr.setRequestHeader('Content-Type', 'application/offset+octet-stream')
+    xhr.setRequestHeader('Upload-Offset', String(offset))
     xhr.setRequestHeader('X-FSS-CSRF', '1')
     xhr.setRequestHeader('X-FSS-Session', id)
-    xhr.setRequestHeader('X-FSS-Filename-Encoding', 'percent-utf8')
-    xhr.upload.onprogress = ({ loaded, total, lengthComputable }) => {
-      if (!signal.aborted && loaded < total) {
-        onProgress({
-          kind: 'sending',
-          percent: lengthComputable ? Math.floor((100 * loaded) / total) : undefined,
-        })
-      }
-    }
-    xhr.upload.onload = () => {
-      if (!signal.aborted) onProgress({ kind: 'waiting' })
+    xhr.upload.onprogress = ({ loaded }) => {
+      if (!signal.aborted) onProgress(Math.min(loaded, body.size))
     }
     xhr.onerror = failure
     xhr.ontimeout = failure
@@ -349,13 +397,9 @@ export function uploadFiles(
     xhr.onloadend = () => signal.removeEventListener('abort', abort)
     xhr.onload = () => {
       const data = parse(xhr.responseText)
-      if (xhr.status !== 201) {
+      if (xhr.status !== 200) {
         reject(apiError(xhr.status, data, (name) => xhr.getResponseHeader(name)))
-      } else if (
-        !isFileList(data) ||
-        data.length !== files.length ||
-        data.some((file) => file.antivirusStatus !== 'not_scanned')
-      ) {
+      } else if (!isUpload(data) || data.id !== uploadId || data.receivedBytes < offset) {
         reject(invalidResponse(xhr.status, xhr.getResponseHeader('X-Request-ID') ?? undefined))
       } else {
         resolve(data)

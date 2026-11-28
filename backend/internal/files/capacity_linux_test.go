@@ -110,8 +110,8 @@ func TestCapacityIntegration(t *testing.T) {
 		return fileTestCall(t, handler, req, status).Body.Bytes()
 	}
 
-	body, typ := fileTestMultipart(t, true, "valid text upload\n")
-	response := call(http.MethodPost, "/api/files", typ, body, http.StatusServiceUnavailable)
+	body := strings.NewReader(`{"fileName":"valid.txt","fileSize":18,"fingerprint":"` + fileTestFingerprint + `"}`)
+	response := call(http.MethodPost, "/api/uploads", "application/json", body, http.StatusServiceUnavailable)
 	var problem struct{ Code string }
 	if err := json.Unmarshal(response, &problem); err != nil || problem.Code != "storage_unavailable" {
 		t.Fatalf("upload error: %s (%v)", response, err)
@@ -157,7 +157,7 @@ func TestCapacityIntegration(t *testing.T) {
 	}
 
 	call(http.MethodDelete, "/api/session", "", nil, http.StatusNoContent)
-	call(http.MethodGet, "/api/session", "", nil, http.StatusUnauthorized)
+	call(http.MethodGet, "/api/session", "", nil, http.StatusNoContent)
 }
 
 func capacityTestVolume(t *testing.T, kind string) string {

@@ -78,7 +78,7 @@ function createScope(session: Session, generation: number): Scope {
 
 async function readSession(signal?: AbortSignal): Promise<Session | null> {
   try {
-    return await api.session(signal)
+    return (await api.session(signal)) ?? null
   } catch (error) {
     if (
       error instanceof ApiError &&

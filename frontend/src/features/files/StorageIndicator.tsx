@@ -1,3 +1,4 @@
+import { LoadingOutlined } from '@ant-design/icons'
 import type { StorageUsage } from '../../api/client'
 import { formatBytes } from '../../shared/lib/format'
 
@@ -36,6 +37,13 @@ export function StorageIndicator({ usage, failed }: { usage?: StorageUsage; fail
       <span>
         {count.format(usage.usedFiles)} из {count.format(usage.quotaFiles)} файлов
       </span>
+      {usage.releasingBytes > 0 || usage.releasingFiles > 0 ? (
+        <span className="storage-releasing" role="status">
+          <LoadingOutlined aria-hidden="true" /> Освобождаем {formatBytes(usage.releasingBytes)}{' '}
+          после удаления. Станет занято{' '}
+          {formatBytes(Math.max(0, usage.usedBytes - usage.releasingBytes))}
+        </span>
+      ) : null}
       {failed && <span role="status">Не удалось обновить. Показаны последние данные.</span>}
     </div>
   )

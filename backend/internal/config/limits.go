@@ -9,19 +9,19 @@ import (
 )
 
 const (
-	MultipartAllowance    = 1 << 20
 	MaxSessionIDs         = 100
 	AntivirusModeDisabled = "disabled"
 	maxTransferBytes      = 1 << 40
 	maxQuotaBytes         = 1 << 50
 	maxOperationSeconds   = 86400
+	maxUploadExpiry       = 30 * 86400
 )
 
 type FilePolicy struct {
 	AntivirusMode         string `json:"antivirusMode"`
 	MaxFileBytes          int64  `json:"maxFileBytes"`
-	MaxBatchBytes         int64  `json:"maxBatchBytes"`
-	MaxUploadFiles        int    `json:"maxUploadFiles"`
+	UploadChunkBytes      int64  `json:"uploadChunkBytes"`
+	UploadExpirySeconds   int    `json:"uploadExpirySeconds"`
 	MaxDeleteIDs          int    `json:"maxDeleteIds"`
 	QuotaBytes            int64  `json:"quotaBytes"`
 	QuotaFiles            int    `json:"quotaFiles"`
@@ -34,8 +34,8 @@ func DefaultFilePolicy() FilePolicy {
 	return FilePolicy{
 		AntivirusMode:         AntivirusModeDisabled,
 		MaxFileBytes:          25 << 20,
-		MaxBatchBytes:         100 << 20,
-		MaxUploadFiles:        10,
+		UploadChunkBytes:      64 << 20,
+		UploadExpirySeconds:   7 * 86400,
 		MaxDeleteIDs:          100,
 		QuotaBytes:            2 << 30,
 		QuotaFiles:            1000,
@@ -47,6 +47,10 @@ func DefaultFilePolicy() FilePolicy {
 
 func (p FilePolicy) UploadTimeout() time.Duration {
 	return time.Duration(p.UploadTimeoutSeconds) * time.Second
+}
+
+func (p FilePolicy) UploadExpiry() time.Duration {
+	return time.Duration(p.UploadExpirySeconds) * time.Second
 }
 
 func (p FilePolicy) RequestTimeout() time.Duration {
@@ -140,7 +144,7 @@ func LoadPasswordPolicy() (PasswordPolicy, error) {
 
 func (r *limitReader) password() PasswordPolicy {
 	p := DefaultPasswordPolicy()
-	p.MinCharacters = r.integer("FSS_MIN_PASSWORD_CHARACTERS", p.MinCharacters, 15, 4096)
+	p.MinCharacters = r.integer("FSS_MIN_PASSWORD_CHARACTERS", p.MinCharacters, 8, 4096)
 	p.MaxCharacters = r.integer("FSS_MAX_PASSWORD_CHARACTERS", p.MaxCharacters, 64, 4096)
 	if r.err == nil && p.MinCharacters > p.MaxCharacters {
 		r.err = errors.New("FSS_MIN_PASSWORD_CHARACTERS must not exceed FSS_MAX_PASSWORD_CHARACTERS")
@@ -152,8 +156,8 @@ func (s *Server) loadLimits() error {
 	r := new(limitReader)
 	p := DefaultFilePolicy()
 	p.MaxFileBytes = r.number("FSS_MAX_FILE_BYTES", p.MaxFileBytes, 1, maxTransferBytes)
-	p.MaxBatchBytes = r.number("FSS_MAX_BATCH_BYTES", p.MaxBatchBytes, 1, maxTransferBytes)
-	p.MaxUploadFiles = r.integer("FSS_MAX_UPLOAD_FILES", p.MaxUploadFiles, 1, 100)
+	p.UploadChunkBytes = r.number("FSS_UPLOAD_CHUNK_BYTES", p.UploadChunkBytes, 1<<20, 1<<30)
+	p.UploadExpirySeconds = r.integer("FSS_UPLOAD_EXPIRY_SECONDS", p.UploadExpirySeconds, 3600, maxUploadExpiry)
 	p.MaxDeleteIDs = r.integer("FSS_MAX_DELETE_IDS", p.MaxDeleteIDs, 1, 1000)
 	p.QuotaBytes = r.number("FSS_QUOTA_BYTES", p.QuotaBytes, 1, maxQuotaBytes)
 	p.QuotaFiles = r.integer("FSS_QUOTA_FILES", p.QuotaFiles, 1, 10000)
@@ -191,10 +195,8 @@ func (s *Server) loadLimits() error {
 	switch {
 	case r.err != nil:
 		return r.err
-	case p.MaxFileBytes > p.MaxBatchBytes || p.MaxBatchBytes > p.QuotaBytes:
-		return errors.New("require FSS_MAX_FILE_BYTES <= FSS_MAX_BATCH_BYTES <= FSS_QUOTA_BYTES")
-	case p.MaxUploadFiles > p.QuotaFiles:
-		return errors.New("FSS_MAX_UPLOAD_FILES must not exceed FSS_QUOTA_FILES")
+	case p.MaxFileBytes > p.QuotaBytes:
+		return errors.New("FSS_MAX_FILE_BYTES must not exceed FSS_QUOTA_BYTES")
 	case t.UploadsPerUser > t.UploadsGlobal:
 		return errors.New("FSS_UPLOADS_PER_USER must not exceed FSS_UPLOADS_GLOBAL")
 	case t.DownloadsPerUser > t.DownloadsGlobal:

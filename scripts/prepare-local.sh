@@ -10,6 +10,8 @@ umask 077
 secrets=${FSS_SECRETS_DIR:-./.secrets/local}
 uploads=${FSS_UPLOADS_HOST_PATH:-/srv/fss/uploads}
 postgres=${FSS_POSTGRES_HOST_PATH:-/srv/fss/postgres}
+days=${FSS_CERT_DAYS:-14}
+[[ $days =~ ^[1-9][0-9]{0,3}$ ]] || { printf '%s\n' 'FSS_CERT_DAYS must be between 1 and 9999.' >&2; exit 1; }
 
 prepare_directory() {
     local directory=$1 owner=$2 group=$3 mode=$4
@@ -46,7 +48,7 @@ install -d -m 0711 -o 0 -g 0 -- "$bundle"
 new_ca() {
     local name=$1
     openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -sha256 \
-        -days 14 -subj "/CN=FSS local $name CA" \
+        -days "$days" -subj "/CN=FSS local $name CA" \
         -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
         -addext 'keyUsage=critical,keyCertSign,cRLSign' \
         -keyout "$staging/$name.key" -out "$staging/$name.crt"
@@ -59,7 +61,7 @@ leaf() {
         -subj "/CN=$name" -keyout "$staging/leaf.key" -out "$staging/leaf.csr"
     printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=%s\n' \
         "$usage" "$san" >"$staging/leaf.ext"
-    openssl x509 -req -in "$staging/leaf.csr" -sha256 -days 14 \
+    openssl x509 -req -in "$staging/leaf.csr" -sha256 -days "$days" \
         -CA "$staging/$ca.crt" -CAkey "$staging/$ca.key" -CAcreateserial \
         -extfile "$staging/leaf.ext" -out "$staging/leaf.crt"
     install -m 0400 -o "$uid" -g "$uid" -- "$staging/leaf.key" "$bundle/$dir/$file.key"

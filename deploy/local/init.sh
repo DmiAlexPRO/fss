@@ -27,32 +27,18 @@ prepare_volume /state/operator 10001:10001 700
 prepare_volume /state/uploads 10001:10001 700
 prepare_volume /state/pgdata 999:999 700
 
+[[ -n ${FSS_LOCAL_PASSWORD-} ]] || fail 'FSS_LOCAL_PASSWORD is empty'
+printf '%s\n' "$FSS_LOCAL_PASSWORD" >"$access/password.tmp"
+chown 10001:10001 -- "$access/password.tmp"
+chmod 0400 -- "$access/password.tmp"
+mv -T -- "$access/password.tmp" "$access/password"
+
 if [[ -f $complete ]]; then
     if [[ -d $stage ]]; then rm -r -- "$stage"; fi
     exit 0
 fi
 
-integer() {
-    local value=$1 min=$2 name=$3
-    [[ $value =~ ^[0-9]+$ ]] || fail "$name must be a decimal integer"
-    value=${value#"${value%%[!0]*}"}
-    [[ ${#value} -le 4 && ${value:-0} -ge $min && ${value:-0} -le 4096 ]] || fail "$name is outside its allowed range"
-    printf '%s\n' "$value"
-}
-
-minimum=$(integer "${FSS_MIN_PASSWORD_CHARACTERS-15}" 15 FSS_MIN_PASSWORD_CHARACTERS)
-maximum=$(integer "${FSS_MAX_PASSWORD_CHARACTERS-1024}" 64 FSS_MAX_PASSWORD_CHARACTERS)
-[[ $minimum -le $maximum ]] || fail 'Password lower bound exceeds upper bound'
-length=$((minimum > 64 ? minimum : 64))
-
 mkdir -p -- "$stage"
-if [[ ! -f $stage/password ]]; then
-    openssl rand -hex "$(((length + 1) / 2))" | cut -c "1-$length" >"$stage/password.tmp"
-    chown 10001:10001 -- "$stage/password.tmp"
-    chmod 0400 -- "$stage/password.tmp"
-    mv -T -- "$stage/password.tmp" "$stage/password"
-fi
-
 FSS_SECRETS_DIR="$stage/bundle" FSS_UPLOADS_HOST_PATH=/state/uploads FSS_POSTGRES_HOST_PATH=/state/pgdata \
     bash /bootstrap/scripts/prepare-local.sh >/dev/null
 
@@ -73,6 +59,5 @@ for directory in frontend app app-db postgres migrator operator; do
     done
 done
 install_once "$stage/bundle/browser-ca.crt" "$access/browser-ca.crt"
-install_once "$stage/password" "$access/password"
 : >"$complete"
 rm -r -- "$stage"

@@ -19,11 +19,11 @@ export RESTIC_REPOSITORY="$root/repository" FSS_BACKUP_STAGING_DIR="$root/state"
 export NOW=1800000000 APP_RUNNING FRONTEND_RUNNING FAILURE
 printf -v OLD_APP_ID '%064d' 1
 printf -v NEW_APP_ID '%064d' 2
-export OLD_APP_ID NEW_APP_ID CURRENT_APP_ID=$OLD_APP_ID API_STATUS=401
+export OLD_APP_ID NEW_APP_ID CURRENT_APP_ID=$OLD_APP_ID API_STATUS=204
 export COMPOSE_PROJECT_NAME=fss
 export PAUSED_APP="$root/state/backup-paused-app"
 export MARKER_SYNCED="$root/state-sync"
-export API_BODY='{"code":"authentication_required"}'
+export API_BODY=''
 printf '%s\n' "$NOW" >"$root/state/last-backup"
 printf '%s\n' 'volume-1' >"$root/uploads/.volume-id"
 printf '%s\n' 'server_name fss.test;' >"$root/secrets/frontend/hostname.conf"
@@ -275,7 +275,7 @@ expect_no_call '^docker start '
 CURRENT_APP_ID=$OLD_APP_ID
 
 for action in deploy monitor; do
-    grep_error='Public API did not return 401 authentication_required.'
+    grep_error='Public API did not return 204 for an anonymous session check.'
     API_STATUS=502 run_ops "$action" 1
     grep -Fq "$grep_error" "$root/output"
     API_STATUS=302 run_ops "$action" 1

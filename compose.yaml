@@ -4,11 +4,11 @@ x-runtime-security: &runtime-security
   read_only: true
   cap_drop: [ALL]
   security_opt: ['no-new-privileges:true']
-  pids_limit: ${FSS_RUNTIME_PIDS_LIMIT-128}
+  pids_limit: ${FSS_RUNTIME_PIDS_LIMIT:?задайте в .env, пример в .env.example}
   ulimits:
     nofile:
-      soft: ${FSS_RUNTIME_NOFILE-4096}
-      hard: ${FSS_RUNTIME_NOFILE-4096}
+      soft: ${FSS_RUNTIME_NOFILE:?задайте в .env, пример в .env.example}
+      hard: ${FSS_RUNTIME_NOFILE:?задайте в .env, пример в .env.example}
   logging:
     driver: local
 
@@ -18,29 +18,29 @@ x-backend: &backend
   build: ./backend
   user: '10001:10001'
   networks: [database]
-  mem_limit: ${FSS_APP_MEMORY_LIMIT-1g}
-  cpus: ${FSS_APP_CPUS-2}
+  mem_limit: ${FSS_APP_MEMORY_LIMIT:?задайте в .env, пример в .env.example}
+  cpus: ${FSS_APP_CPUS:?задайте в .env, пример в .env.example}
 
 x-postgres-client: &postgres-client
   FSS_POSTGRES_HOST: db
   FSS_POSTGRES_PORT: '5432'
-  FSS_POSTGRES_DB: ${POSTGRES_DB:-fss}
+  FSS_POSTGRES_DB: ${POSTGRES_DB:?задайте в .env, пример в .env.example}
   FSS_POSTGRES_CA_FILE: /run/fss/db/ca.crt
   FSS_POSTGRES_CERT_FILE: /run/fss/db/client.crt
   FSS_POSTGRES_KEY_FILE: /run/fss/db/client.key
-  FSS_DB_MAX_CONNECTIONS: ${FSS_DB_MAX_CONNECTIONS-12}
-  FSS_DB_CONNECT_TIMEOUT_SECONDS: ${FSS_DB_CONNECT_TIMEOUT_SECONDS-5}
+  FSS_DB_MAX_CONNECTIONS: ${FSS_DB_MAX_CONNECTIONS:?задайте в .env, пример в .env.example}
+  FSS_DB_CONNECT_TIMEOUT_SECONDS: ${FSS_DB_CONNECT_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
 
 x-file-transfer: &file-transfer
-  FSS_MAX_BATCH_BYTES: ${FSS_MAX_BATCH_BYTES-104857600}
-  FSS_UPLOAD_READ_TIMEOUT_SECONDS: ${FSS_UPLOAD_READ_TIMEOUT_SECONDS-30}
-  FSS_UPLOAD_TIMEOUT_SECONDS: ${FSS_UPLOAD_TIMEOUT_SECONDS-300}
-  FSS_DOWNLOAD_TIMEOUT_SECONDS: ${FSS_DOWNLOAD_TIMEOUT_SECONDS-600}
-  FSS_REQUEST_TIMEOUT_SECONDS: ${FSS_REQUEST_TIMEOUT_SECONDS-15}
+  FSS_UPLOAD_CHUNK_BYTES: ${FSS_UPLOAD_CHUNK_BYTES:?задайте в .env, пример в .env.example}
+  FSS_UPLOAD_READ_TIMEOUT_SECONDS: ${FSS_UPLOAD_READ_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
+  FSS_UPLOAD_TIMEOUT_SECONDS: ${FSS_UPLOAD_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
+  FSS_DOWNLOAD_TIMEOUT_SECONDS: ${FSS_DOWNLOAD_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
+  FSS_REQUEST_TIMEOUT_SECONDS: ${FSS_REQUEST_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
 
 x-password-policy: &password-policy
-  FSS_MIN_PASSWORD_CHARACTERS: ${FSS_MIN_PASSWORD_CHARACTERS-15}
-  FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
+  FSS_MIN_PASSWORD_CHARACTERS: ${FSS_MIN_PASSWORD_CHARACTERS:?задайте в .env, пример в .env.example}
+  FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS:?задайте в .env, пример в .env.example}
 
 services:
   frontend:
@@ -49,20 +49,20 @@ services:
     build: ./frontend
     user: '101:101'
     ports:
-      - '${FSS_BIND_IP:-127.0.0.1}:${FSS_HTTPS_PORT:-8443}:8443'
+      - '${FSS_BIND_IP:-127.0.0.1}:${FSS_HTTPS_PORT:?задайте в .env, пример в .env.example}:8443'
     networks:
       proxy: {}
       edge: { gw_priority: 1 }
     dns: ['127.0.0.1']
-    mem_limit: ${FSS_FRONTEND_MEMORY_LIMIT-128m}
-    cpus: ${FSS_FRONTEND_CPUS-1}
+    mem_limit: ${FSS_FRONTEND_MEMORY_LIMIT:?задайте в .env, пример в .env.example}
+    cpus: ${FSS_FRONTEND_CPUS:?задайте в .env, пример в .env.example}
     environment:
       <<: *file-transfer
-      FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS-1024}
-      FSS_PROXY_LOGIN_RATE_PER_MINUTE: ${FSS_PROXY_LOGIN_RATE_PER_MINUTE-30}
-      FSS_PROXY_LOGIN_BURST: ${FSS_PROXY_LOGIN_BURST-20}
-      FSS_PROXY_CLIENT_CONNECTIONS: ${FSS_PROXY_CLIENT_CONNECTIONS-32}
-      FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS: ${FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS-30}
+      FSS_MAX_PASSWORD_CHARACTERS: ${FSS_MAX_PASSWORD_CHARACTERS:?задайте в .env, пример в .env.example}
+      FSS_PROXY_LOGIN_RATE_PER_MINUTE: ${FSS_PROXY_LOGIN_RATE_PER_MINUTE:?задайте в .env, пример в .env.example}
+      FSS_PROXY_LOGIN_BURST: ${FSS_PROXY_LOGIN_BURST:?задайте в .env, пример в .env.example}
+      FSS_PROXY_CLIENT_CONNECTIONS: ${FSS_PROXY_CLIENT_CONNECTIONS:?задайте в .env, пример в .env.example}
+      FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS: ${FSS_PROXY_DOWNLOAD_IDLE_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
     tmpfs:
       - /tmp:mode=0700,uid=101,gid=101,size=16m
     volumes:
@@ -83,37 +83,37 @@ services:
     <<: *backend
     command: ['serve']
     networks: [proxy, database]
-    stop_grace_period: ${FSS_APP_STOP_GRACE_PERIOD-40s}
+    stop_grace_period: ${FSS_APP_STOP_GRACE_PERIOD:?задайте в .env, пример в .env.example}
     environment:
       <<: [*postgres-client, *file-transfer, *password-policy]
       FSS_POSTGRES_USER: fss_app
       FSS_HTTP_ADDR: ':8443'
-      FSS_PUBLIC_ORIGIN: ${FSS_PUBLIC_ORIGIN:-https://localhost:8443}
+      FSS_PUBLIC_ORIGIN: ${FSS_PUBLIC_ORIGIN:?задайте в .env, пример в .env.example}
       FSS_TLS_CERT_FILE: /run/fss/tls/server.crt
       FSS_TLS_KEY_FILE: /run/fss/tls/server.key
       FSS_CLIENT_CA_FILE: /run/fss/tls/ca.crt
       FSS_FRONTEND_IDENTITY: frontend
       FSS_UPLOAD_DIR: /app/uploads
-      FSS_MAX_FILE_BYTES: ${FSS_MAX_FILE_BYTES-26214400}
-      FSS_MAX_UPLOAD_FILES: ${FSS_MAX_UPLOAD_FILES-10}
-      FSS_MAX_DELETE_IDS: ${FSS_MAX_DELETE_IDS-100}
-      FSS_QUOTA_BYTES: ${FSS_QUOTA_BYTES-2147483648}
-      FSS_QUOTA_FILES: ${FSS_QUOTA_FILES-1000}
-      FSS_MAX_FILENAME_BYTES: ${FSS_MAX_FILENAME_BYTES-255}
-      FSS_UPLOADS_PER_USER: ${FSS_UPLOADS_PER_USER-2}
-      FSS_UPLOADS_GLOBAL: ${FSS_UPLOADS_GLOBAL-4}
-      FSS_DOWNLOADS_PER_USER: ${FSS_DOWNLOADS_PER_USER-4}
-      FSS_DOWNLOADS_GLOBAL: ${FSS_DOWNLOADS_GLOBAL-16}
-      FSS_VOLUME_RESERVE_BYTES: ${FSS_VOLUME_RESERVE_BYTES-1073741824}
-      FSS_VOLUME_RESERVE_PERCENT: ${FSS_VOLUME_RESERVE_PERCENT-5}
-      FSS_VOLUME_RESERVE_INODES: ${FSS_VOLUME_RESERVE_INODES-32}
-      FSS_SESSION_TTL_SECONDS: ${FSS_SESSION_TTL_SECONDS-28800}
-      FSS_SESSION_IDLE_TIMEOUT_SECONDS: ${FSS_SESSION_IDLE_TIMEOUT_SECONDS-1800}
-      FSS_MAX_SESSIONS: ${FSS_MAX_SESSIONS-5}
-      FSS_LOGIN_ATTEMPTS_PER_LOGIN: ${FSS_LOGIN_ATTEMPTS_PER_LOGIN-10}
-      FSS_LOGIN_ATTEMPTS_PER_IP: ${FSS_LOGIN_ATTEMPTS_PER_IP-50}
-      FSS_LOGIN_WINDOW_SECONDS: ${FSS_LOGIN_WINDOW_SECONDS-900}
-      FSS_PASSWORD_HASH_SLOTS: ${FSS_PASSWORD_HASH_SLOTS-2}
+      FSS_MAX_FILE_BYTES: ${FSS_MAX_FILE_BYTES:?задайте в .env, пример в .env.example}
+      FSS_UPLOAD_EXPIRY_SECONDS: ${FSS_UPLOAD_EXPIRY_SECONDS:?задайте в .env, пример в .env.example}
+      FSS_MAX_DELETE_IDS: ${FSS_MAX_DELETE_IDS:?задайте в .env, пример в .env.example}
+      FSS_QUOTA_BYTES: ${FSS_QUOTA_BYTES:?задайте в .env, пример в .env.example}
+      FSS_QUOTA_FILES: ${FSS_QUOTA_FILES:?задайте в .env, пример в .env.example}
+      FSS_MAX_FILENAME_BYTES: ${FSS_MAX_FILENAME_BYTES:?задайте в .env, пример в .env.example}
+      FSS_UPLOADS_PER_USER: ${FSS_UPLOADS_PER_USER:?задайте в .env, пример в .env.example}
+      FSS_UPLOADS_GLOBAL: ${FSS_UPLOADS_GLOBAL:?задайте в .env, пример в .env.example}
+      FSS_DOWNLOADS_PER_USER: ${FSS_DOWNLOADS_PER_USER:?задайте в .env, пример в .env.example}
+      FSS_DOWNLOADS_GLOBAL: ${FSS_DOWNLOADS_GLOBAL:?задайте в .env, пример в .env.example}
+      FSS_VOLUME_RESERVE_BYTES: ${FSS_VOLUME_RESERVE_BYTES:?задайте в .env, пример в .env.example}
+      FSS_VOLUME_RESERVE_PERCENT: ${FSS_VOLUME_RESERVE_PERCENT:?задайте в .env, пример в .env.example}
+      FSS_VOLUME_RESERVE_INODES: ${FSS_VOLUME_RESERVE_INODES:?задайте в .env, пример в .env.example}
+      FSS_SESSION_TTL_SECONDS: ${FSS_SESSION_TTL_SECONDS:?задайте в .env, пример в .env.example}
+      FSS_SESSION_IDLE_TIMEOUT_SECONDS: ${FSS_SESSION_IDLE_TIMEOUT_SECONDS:?задайте в .env, пример в .env.example}
+      FSS_MAX_SESSIONS: ${FSS_MAX_SESSIONS:?задайте в .env, пример в .env.example}
+      FSS_LOGIN_ATTEMPTS_PER_LOGIN: ${FSS_LOGIN_ATTEMPTS_PER_LOGIN:?задайте в .env, пример в .env.example}
+      FSS_LOGIN_ATTEMPTS_PER_IP: ${FSS_LOGIN_ATTEMPTS_PER_IP:?задайте в .env, пример в .env.example}
+      FSS_LOGIN_WINDOW_SECONDS: ${FSS_LOGIN_WINDOW_SECONDS:?задайте в .env, пример в .env.example}
+      FSS_PASSWORD_HASH_SLOTS: ${FSS_PASSWORD_HASH_SLOTS:?задайте в .env, пример в .env.example}
     tmpfs:
       - /tmp:mode=0700,uid=10001,gid=10001,size=16m
     volumes:
@@ -179,11 +179,11 @@ services:
     build: ./deploy/postgres
     user: '999:999'
     networks: [database]
-    mem_limit: ${FSS_POSTGRES_MEMORY_LIMIT-768m}
-    cpus: ${FSS_POSTGRES_CPUS-2}
-    shm_size: ${FSS_POSTGRES_SHM_SIZE-128m}
+    mem_limit: ${FSS_POSTGRES_MEMORY_LIMIT:?задайте в .env, пример в .env.example}
+    cpus: ${FSS_POSTGRES_CPUS:?задайте в .env, пример в .env.example}
+    shm_size: ${FSS_POSTGRES_SHM_SIZE:?задайте в .env, пример в .env.example}
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-fss}
+      POSTGRES_DB: ${POSTGRES_DB:?задайте в .env, пример в .env.example}
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD_FILE: /run/fss/db/bootstrap-password
       POSTGRES_INITDB_ARGS: '--auth-local=peer --auth-host=scram-sha-256'

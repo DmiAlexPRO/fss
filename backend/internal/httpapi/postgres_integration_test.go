@@ -225,11 +225,11 @@ func TestSessionsOnPostgres(t *testing.T) {
 		"sessionIds": []string{otherSession.ID, target.ID},
 	}
 	wantResponse(t, request("DELETE", "/api/sessions", current.Cookie, current.ID, selected), 200, "not_found")
-	wantResponse(t, request("GET", "/api/session", target.Cookie, "", nil), 401, "authentication_required")
+	wantResponse(t, request("GET", "/api/session", target.Cookie, "", nil), 204, "")
 	wantResponse(t, request("GET", "/api/session", otherSession.Cookie, "", nil), 200, "")
 
 	newSession := readLogin(loginRequest(login, secret, current.Cookie))
-	wantResponse(t, request("GET", "/api/session", current.Cookie, "", nil), 401, "authentication_required")
+	wantResponse(t, request("GET", "/api/session", current.Cookie, "", nil), 204, "")
 	logout := request("DELETE", "/api/session", newSession.Cookie, newSession.ID, nil)
 	wantResponse(t, logout, 204, "")
 	if cookies := logout.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge >= 0 || !cookies[0].Secure {
@@ -267,14 +267,14 @@ func TestSessionsOnPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, past := range issued {
-		wantResponse(t, request("GET", "/api/session", past.Cookie, "", nil), 401, "authentication_required")
+		wantResponse(t, request("GET", "/api/session", past.Cookie, "", nil), 204, "")
 	}
 	wantResponse(t, loginRequest(login, secret, nil), 401, "invalid_credentials")
 	activeAfterReset := readLogin(loginRequest(login, newSecret, nil))
 	if err := auth.ManageAccount(ctx, operator, "disable", login, NewRequestID(), nil, ""); err != nil {
 		t.Fatal(err)
 	}
-	wantResponse(t, request("GET", "/api/session", activeAfterReset.Cookie, "", nil), 401, "authentication_required")
+	wantResponse(t, request("GET", "/api/session", activeAfterReset.Cookie, "", nil), 204, "")
 	wantResponse(t, loginRequest(login, newSecret, nil), 401, "invalid_credentials")
 
 	unknown := "c-" + NewRequestID()

@@ -22,16 +22,17 @@ import (
 	"fss/internal/config"
 	"fss/internal/storage"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const recoveryBytes = "durable fixture bytes\n"
 
 var recoveryStages = []string{
-	"reserved", "marked", "unmarked", "foreign", "owned", "partial",
-	"synced", "ready", "deleting", "bytes_removed", "marker_removed",
+	"reserved", "marked", "unmarked", "foreign", "expired", "owned", "partial",
+	"progressed", "ready", "deleting", "bytes_removed", "marker_removed",
 }
+
+var resumableStages = map[string]bool{"owned": true, "partial": true, "progressed": true}
 
 type recoveryRequest struct{ Root, SessionToken string }
 
@@ -97,30 +98,19 @@ func prepareRecoveryFixtures() error {
 }
 
 func createRecoveryFixture(ctx context.Context, service *Service, principal auth.Principal, root, stage string) (object, error) {
-	batch := storage.RandomUUID()
-	if stage == "synced" || stage == "ready" || stage == "deleting" ||
-		stage == "bytes_removed" || stage == "marker_removed" {
-		fixture, err := createCompleteRecoveryFixture(ctx, service, principal, batch, stage)
-		if err != nil || stage != "marker_removed" {
-			return fixture, err
-		}
-		if err := os.Remove(filepath.Join(root, fixture.Key, ".owner-"+fixture.Token)); err != nil {
-			return fixture, err
-		}
-		dir, err := os.Open(filepath.Join(root, fixture.Key))
-		if err != nil {
-			return fixture, err
-		}
-		return fixture, errors.Join(dir.Sync(), dir.Close())
-	}
-
-	fixture, err := service.reserveObject(ctx, principal, batch, stage+".txt")
+	size := int64(len(recoveryBytes))
+	upload, err := service.reserveUpload(ctx, principal, storage.RandomUUID(), uploadRequest{
+		FileName: stage + ".txt", FileSize: &size, Fingerprint: fileTestFingerprint,
+	})
+	fixture := upload.object
 	if err != nil {
 		return fixture, err
 	}
 	switch stage {
 	case "reserved":
 		return fixture, nil
+	case "marked":
+		return fixture, service.Storage.CreateObject(fixture.Key, fixture.Token)
 	case "unmarked":
 		return fixture, os.Mkdir(filepath.Join(root, fixture.Key), 0700)
 	case "foreign":
@@ -130,46 +120,40 @@ func createRecoveryFixture(ctx context.Context, service *Service, principal auth
 		}
 		return fixture, os.WriteFile(filepath.Join(root, fixture.Key, "data"), []byte("foreign canary"), 0600)
 	}
-	if err := service.Storage.CreateObject(fixture.Key, fixture.Token); err != nil || stage == "marked" {
+	if err := service.prepareObject(ctx, principal, fixture); err != nil {
 		return fixture, err
 	}
-	_, err = service.Pool.Exec(ctx, "UPDATE fss.file_metadata SET disk_stage='owned' WHERE id=$1", fixture.ID)
-	if err != nil || stage == "owned" {
-		return fixture, err
-	}
-	if err := service.reserveBytes(ctx, principal, fixture.ID, int64(len(recoveryBytes))); err != nil {
+	fixture.Stage = "owned"
+	switch stage {
+	case "owned":
+		return fixture, nil
+	case "expired":
+		_, err := service.Pool.Exec(ctx,
+			"UPDATE fss.file_metadata SET upload_expires_at=statement_timestamp()-interval '1 second' WHERE id=$1", fixture.ID)
 		return fixture, err
 	}
 
-	f, err := service.Storage.CreateData(fixture.Key, fixture.Token)
+	f, err := service.Storage.OpenData(fixture.Key, fixture.Token)
 	if err != nil {
 		return fixture, err
 	}
-	_, err = io.WriteString(f, recoveryBytes[:len(recoveryBytes)/2])
-	return fixture, err
-}
-
-func createCompleteRecoveryFixture(ctx context.Context, service *Service, principal auth.Principal, batch, stage string) (object, error) {
-	var total int64
-	fixture := object{Owner: principal.UserID}
-	var fileID int64
-	if err := service.receive(ctx, principal, batch, stage+".txt", strings.NewReader(recoveryBytes), &total, &fileID); err != nil {
+	content := recoveryBytes
+	if stage == "partial" {
+		content = recoveryBytes[:len(recoveryBytes)/2]
+	}
+	_, err = io.WriteString(f, content)
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil || stage == "partial" {
 		return fixture, err
 	}
-	err := service.Pool.QueryRow(ctx, `SELECT id,stored_file_name,ownership_token,disk_stage
-		FROM fss.file_metadata WHERE batch_id=$1`, batch).Scan(&fixture.ID, &fixture.Key, &fixture.Token, &fixture.Stage)
-	if err != nil || stage == "synced" {
+	h, err := restoreHash(upload.HashState)
+	if err != nil {
 		return fixture, err
 	}
-
-	err = service.transaction(ctx, principal, false, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE fss.file_metadata SET state='ready',upload_date=transaction_timestamp()
-			WHERE id=$1`, fixture.ID); err != nil {
-			return err
-		}
-		return audit(ctx, tx, principal, "crash-fixture", "upload", "published", batch, &fixture.ID)
-	})
-	if err != nil || stage == "ready" {
+	h.Write([]byte(recoveryBytes))
+	if err := service.commitProgress(ctx, &upload, size, h); err != nil || stage == "progressed" {
+		return fixture, err
+	}
+	if _, err := service.publishUpload(ctx, principal, upload); err != nil || stage == "ready" {
 		return fixture, err
 	}
 	if _, err := service.Pool.Exec(ctx,
@@ -180,12 +164,19 @@ func createCompleteRecoveryFixture(ctx context.Context, service *Service, princi
 	if err := service.Storage.RemoveData(fixture.Key, fixture.Token, false); err != nil {
 		return fixture, err
 	}
-	_, err = service.Pool.Exec(
-		ctx,
-		"UPDATE fss.file_metadata SET disk_stage='bytes_removed',reserved_bytes=0 WHERE id=$1",
-		fixture.ID,
-	)
-	return fixture, err
+	if _, err = service.Pool.Exec(ctx,
+		"UPDATE fss.file_metadata SET disk_stage='bytes_removed',reserved_bytes=0 WHERE id=$1", fixture.ID,
+	); err != nil || stage == "bytes_removed" {
+		return fixture, err
+	}
+	if err := os.Remove(filepath.Join(root, fixture.Key, ".owner-"+fixture.Token)); err != nil {
+		return fixture, err
+	}
+	dir, err := os.Open(filepath.Join(root, fixture.Key))
+	if err != nil {
+		return fixture, err
+	}
+	return fixture, errors.Join(dir.Sync(), dir.Close())
 }
 
 func checkCrashRecovery(t *testing.T, options Options, root, sessionToken string, owner int64) {
@@ -241,7 +232,8 @@ func checkCrashRecovery(t *testing.T, options Options, root, sessionToken string
 		FROM fss.file_metadata WHERE owner_id=$1`, owner).Scan(&count, &reserved); err != nil {
 		t.Fatal(err)
 	}
-	if count != 1 || reserved != int64(len(recoveryBytes)) {
+	survivors := int64(1 + len(resumableStages))
+	if count != survivors || reserved != survivors*int64(len(recoveryBytes)) {
 		t.Fatalf("abandoned rows or quota survived: count=%d reserve=%d", count, reserved)
 	}
 
@@ -266,6 +258,10 @@ func checkCrashRecovery(t *testing.T, options Options, root, sessionToken string
 			if err = errors.Join(err, file.Close()); err != nil || string(data) != recoveryBytes {
 				t.Fatalf("published bytes changed: %v", err)
 			}
+		case "owned", "partial", "progressed":
+			if _, err := os.Lstat(filepath.Join(dir, "data")); err != nil {
+				t.Fatalf("resumable %s upload lost its bytes: %v", stage, err)
+			}
 		case "unmarked":
 			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
 				t.Fatalf("unmarked directory changed: %v", err)
@@ -278,6 +274,25 @@ func checkCrashRecovery(t *testing.T, options Options, root, sessionToken string
 			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("%s bytes or marker survived: %v", stage, err)
 			}
+		}
+	}
+
+	principal, err := service.Auth.Authenticate(ctx, sessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := fileTestHandler(service)
+	for stage := range resumableStages {
+		fixture := fixtures[stage]
+		received := fileTestReceived(t, ctx, options.Pool, root, fixture.ID)
+		finished := fileTestAppend(t, ctx, handler, principal, sessionToken, fixture.ID, received, recoveryBytes[received:], 200)
+		if finished.File == nil {
+			t.Fatalf("%s upload was not published after resumption", stage)
+		}
+		path := fmt.Sprintf("/api/files/%d/download", fixture.ID)
+		download := fileTestCall(t, handler, fileTestRequest(ctx, principal, sessionToken, "GET", path, "", nil), 200)
+		if download.Body.String() != recoveryBytes {
+			t.Fatalf("%s upload bytes differ after resumption", stage)
 		}
 	}
 }

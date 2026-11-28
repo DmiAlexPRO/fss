@@ -296,7 +296,15 @@ h2 + .caption-meta {
   padding: 3px 9px;
   font-size: 13px;
 }
-.picked-files li span:last-child {
+.picked-files li .unpick-file {
+  flex: none;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  margin-right: -5px;
+  color: var(--muted);
+}
+.picked-files li > span:not(.anticon) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -305,8 +313,63 @@ h2 + .caption-meta {
   color: var(--muted);
   font-size: 14px;
 }
-.upload-status .ant-progress {
-  margin-top: 5px;
+.upload-queue {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.upload-queue-heading {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid #d6e1f3;
+  padding-top: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.upload-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 12px;
+  background: var(--surface);
+  border: 1px solid #d8e5fa;
+  border-radius: 8px;
+  padding: 9px 12px;
+  min-width: 0;
+}
+.upload-row-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+.upload-row-meta {
+  grid-column: 1;
+  color: var(--muted);
+  font-size: 12px;
+}
+.upload-row-meta[data-error='true'] {
+  color: #cf1322;
+}
+.upload-row .ant-progress {
+  grid-column: 1;
+  margin: 0;
+}
+.upload-row-actions {
+  grid-column: 2;
+  grid-row: 1 / span 3;
+  display: flex;
+  gap: 2px;
+}
+.storage-releasing {
+  color: var(--accent, #1d4ed8);
 }
 .file-list {
   overflow: hidden;
@@ -544,19 +607,24 @@ h2 + .caption-meta {
     grid-area: 1 / 2 / 2 / 4;
   }
   .table-region .ant-table-tbody > tr.ant-table-row > td:nth-child(3) {
-    grid-area: 2 / 2;
+    grid-area: 3 / 2 / 4 / 5;
     font-size: 12px;
     color: var(--muted);
   }
   .table-region .ant-table-tbody > tr.ant-table-row > td:nth-child(4) {
-    grid-area: 2 / 3 / 3 / 5;
+    grid-area: 2 / 2;
     font-size: 12px;
     color: var(--muted);
   }
   .table-region .ant-table-tbody > tr.ant-table-row > td:nth-child(5) {
-    grid-area: 3 / 2 / 4 / 5;
+    grid-area: 2 / 3 / 3 / 5;
+    font-size: 12px;
+    color: var(--muted);
   }
   .table-region .ant-table-tbody > tr.ant-table-row > td:nth-child(6) {
+    grid-area: 4 / 2 / 5 / 5;
+  }
+  .table-region .ant-table-tbody > tr.ant-table-row > td:nth-child(7) {
     grid-area: 1 / 4;
   }
   .table-region .ant-table-tbody > tr.ant-table-row.ant-table-row-selected {

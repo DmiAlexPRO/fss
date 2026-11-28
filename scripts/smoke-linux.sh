@@ -12,7 +12,7 @@ export FSS_PUBLIC_ORIGIN=https://localhost:$FSS_HTTPS_PORT
 export POSTGRES_DB=fss
 export COMPOSE_PROJECT_NAME=fss-smoke-${runtime_root##*.}
 export COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME,,}
-compose=(docker compose -f compose.yaml)
+compose=(docker compose --env-file .env.example -f compose.yaml)
 
 cleanup() {
     local exit_code=$?
@@ -24,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT
 (
-    bootstrap=(docker compose -p "${COMPOSE_PROJECT_NAME}-bootstrap" -f compose.yaml -f compose.override.yaml)
+    bootstrap=(docker compose --env-file .env.example -p "${COMPOSE_PROJECT_NAME}-bootstrap" -f compose.yaml -f compose.override.yaml)
     trap '"${bootstrap[@]}" down --volumes' EXIT
     "${bootstrap[@]}" run --build --rm --no-deps local-init
     "${bootstrap[@]}" run --no-deps --rm local-init
@@ -46,12 +46,11 @@ nonce=$(sed -n "s/.*style-src 'self' 'nonce-\([a-f0-9]\{32\}\)'.*/\1/p" "$runtim
 [[ "$nonce" =~ ^[a-f0-9]{32}$ ]]
 grep -Eq "<meta [^>]*content=\"$nonce\"" "$runtime_root/index"
 status=$(request --output "$runtime_root/session" --write-out '%{http_code}' "$FSS_PUBLIC_ORIGIN/api/session")
-[[ $status == 401 ]]
-jq -e '.code == "authentication_required"' "$runtime_root/session" >/dev/null
+[[ $status == 204 && ! -s $runtime_root/session ]]
 [[ $(request --output /dev/null --write-out '%{http_code}' "$FSS_PUBLIC_ORIGIN/readyz") == 404 ]]
 
 nginx_config=$("${compose[@]}" run --rm --no-deps \
-    -e FSS_MAX_BATCH_BYTES=2097152 -e FSS_REQUEST_TIMEOUT_SECONDS=45 \
+    -e FSS_UPLOAD_CHUNK_BYTES=3145728 -e FSS_REQUEST_TIMEOUT_SECONDS=45 \
     -e FSS_DOWNLOAD_TIMEOUT_SECONDS=120 -e FSS_UPLOAD_TIMEOUT_SECONDS=150 \
     -e FSS_UPLOAD_READ_TIMEOUT_SECONDS=25 -e FSS_PROXY_LOGIN_RATE_PER_MINUTE=40 \
     -e FSS_MAX_PASSWORD_CHARACTERS=4096 frontend -T 2>/dev/null)
@@ -61,7 +60,7 @@ grep -Fq 'proxy_read_timeout 165s;' <<<"$nginx_config"
 grep -Fq 'proxy_send_timeout 25s;' <<<"$nginx_config"
 grep -Fq 'rate=40r/m;' <<<"$nginx_config"
 grep -Fq 'sub_filter "__FSS_REQUEST_TIMEOUT_SECONDS__" "45";' <<<"$nginx_config"
-if "${compose[@]}" run --rm --no-deps -e 'FSS_MAX_BATCH_BYTES=1; return 200;' frontend -t; then
+if "${compose[@]}" run --rm --no-deps -e 'FSS_UPLOAD_CHUNK_BYTES=1; return 200;' frontend -t; then
     printf '%s\n' 'Nginx accepted a malformed environment limit.' >&2
     exit 1
 fi

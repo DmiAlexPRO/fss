@@ -115,7 +115,6 @@ func TestFrontendMutualTLS(t *testing.T) {
 			"FSS_AV_SCAN_TIMEOUT_SECONDS":      "invalid",
 			"FSS_AV_MAX_THREADS":               "invalid",
 			"FSS_MAX_FILE_BYTES":               "2147483648",
-			"FSS_MAX_BATCH_BYTES":              "2147483648",
 			"FSS_QUOTA_BYTES":                  "2147483648",
 		} {
 			t.Setenv(name, value)

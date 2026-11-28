@@ -12,7 +12,7 @@
     "format:check": "prettier --check index.html *.ts *.js src test",
     "api:generate": "openapi-typescript ../backend/openapi.yaml -o src/api/openapi.ts",
     "api:check": "openapi-typescript ../backend/openapi.yaml -o src/api/openapi.ts --check",
-    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test test/*.test.ts",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types --test test/*.test.ts",
     "test:e2e": "playwright test",
     "test:e2e:integration": "playwright test --grep real"
   },

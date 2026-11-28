@@ -29,12 +29,12 @@ local_services=$(cat <<'JQ'
   ([$s.app, $s.db, $s.migrate, $s.frontend] | all(.volumes | all(
     if (.target | startswith("/run/fss/") or . == "/app/uploads" or . == "/var/lib/postgresql/data")
     then .type == "volume" else true end))) and
-  ($s.app.environment.FSS_MAX_BATCH_BYTES == $s.frontend.environment.FSS_MAX_BATCH_BYTES)
+  ($s.app.environment.FSS_UPLOAD_CHUNK_BYTES == $s.frontend.environment.FSS_UPLOAD_CHUNK_BYTES)
 JQ
 )
 
 unset COMPOSE_FILE COMPOSE_PROFILES
-compose=(docker compose --env-file /dev/null --profile '*')
+compose=(docker compose --env-file .env.example --profile '*')
 
 check_config() {
     local rules=$1

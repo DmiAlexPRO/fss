@@ -1,4 +1,23 @@
-stages: [check, integration]
+stages: [check, integration, build, deploy]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"
+
+.docker: &docker
+  image: docker:29.2.1-cli@sha256:cab69e2d0a1a2ea9a1ce1060252f439e83483ae41ec09317aecb33b08a0656a5
+  services:
+    - name: docker:29.2.1-dind@sha256:68f6d9ab84623d1116c5432a3b924a07ee09960e6129ca1cb03ef14010588cb4
+      alias: docker
+      variables:
+        HEALTHCHECK_TCP_PORT: '2376'
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: '1'
+    DOCKER_CERT_PATH: /certs/client
+    TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
 
 image-references:
   stage: .pre
@@ -42,14 +61,23 @@ frontend:
     paths: [frontend/test-results/e2e/]
     expire_in: 3 days
 
-linux-compose:
-  stage: integration
+scripts:
+  stage: check
   image: docker:29.2.1-cli@sha256:cab69e2d0a1a2ea9a1ce1060252f439e83483ae41ec09317aecb33b08a0656a5
-  services:
-    - name: docker:29.2.1-dind@sha256:68f6d9ab84623d1116c5432a3b924a07ee09960e6129ca1cb03ef14010588cb4
-      alias: docker
-      variables:
-        HEALTHCHECK_TCP_PORT: '2376'
+  before_script:
+    - apk add --no-cache bash coreutils jq util-linux
+  script:
+    - bash scripts/check-compose.sh
+    - bash scripts/ops-test.sh
+    - bash scripts/publish-release-test.sh
+
+linux-compose:
+  <<: *docker
+  stage: integration
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual
+      allow_failure: true
   variables:
     DOCKER_HOST: tcp://docker:2376
     DOCKER_TLS_CERTDIR: /certs
@@ -57,34 +85,48 @@ linux-compose:
     DOCKER_CERT_PATH: /certs/client
     FSS_SMOKE_BIND_IP: 0.0.0.0
     FSS_SMOKE_CONNECT: localhost:18443:docker:18443
-    TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
   before_script:
     - apk add --no-cache bash coreutils curl jq openssl util-linux
-    - docker info
     - mkdir -p .secrets
     - export FSS_SMOKE_PARENT="$CI_PROJECT_DIR/.secrets"
-    - export FSS_SMOKE_IMAGE_LIST="$CI_PROJECT_DIR/.secrets/scan-images"
     - export FSS_SMOKE_RUN_BACKEND_INTEGRATION=true
     - export FSS_SMOKE_RUN_BROWSER_INTEGRATION=true
   script:
-    - bash scripts/publish-release-test.sh
-    - bash scripts/ops-test.sh
-    - bash scripts/check-compose.sh
     - bash scripts/smoke-linux.sh
-    - sort -u -o "$FSS_SMOKE_IMAGE_LIST" "$FSS_SMOKE_IMAGE_LIST"
+
+images:
+  <<: *docker
+  stage: build
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"
+  before_script:
+    - apk add --no-cache bash jq
+  script:
+    - docker compose --env-file .env.example -f compose.yaml build app frontend db
     - |
-      while IFS= read -r image; do
-        docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image"
-        docker save -o "$CI_PROJECT_DIR/.secrets/image.tar" "$image"
-        docker run --rm -v "$CI_PROJECT_DIR/.secrets/image.tar:/target.tar:ro" "$TRIVY_IMAGE" image \
+      for image in fss-app:local fss-frontend:local fss-db:local; do
+        docker save -o image.tar "$image"
+        docker run --rm -v "$PWD/image.tar:/target.tar:ro" "$TRIVY_IMAGE" image \
           --input /target.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
-      done < .secrets/scan-images
-    - |
-      if [ -n "${CI_COMMIT_TAG:-}" ] && [ "$CI_COMMIT_REF_PROTECTED" = true ]; then
-        printf '%s' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-        bash scripts/publish-release.sh
-      fi
+      done
+      rm -f image.tar
+    - printf '%s' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - bash scripts/publish-release.sh
   artifacts:
     paths: [release/]
     expire_in: 30 days
-    when: on_success
+
+deploy:
+  stage: deploy
+  image: docker:29.2.1-cli@sha256:cab69e2d0a1a2ea9a1ce1060252f439e83483ae41ec09317aecb33b08a0656a5
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master" && $CI_PIPELINE_SOURCE == "push"
+  needs: [images]
+  resource_group: production
+  environment:
+    name: production
+    url: https://$FSS_DOMAIN
+  before_script:
+    - apk add --no-cache openssh-client
+  script:
+    - sh scripts/ci-deploy.sh

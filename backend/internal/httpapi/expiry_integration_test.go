@@ -213,7 +213,7 @@ func checkSessionExpiry(t *testing.T, app, operator, migrator *pgxpool.Pool, lis
 			request.AddCookie(&http.Cookie{Name: "__Host-fss_session", Value: token})
 			response := httptest.NewRecorder()
 			api.ServeHTTP(response, request)
-			want := 401
+			want := 204
 			if mode == "active" {
 				want = 200
 			}
