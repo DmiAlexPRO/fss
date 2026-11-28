@@ -54,7 +54,7 @@ frontend:
     - npm test
     - npm run build
     - npx playwright install --with-deps chromium
-    - npm run test:e2e
+    - LC_ALL=C.UTF-8 npm run test:e2e
     - npm audit --audit-level=high
   artifacts:
     when: on_failure
