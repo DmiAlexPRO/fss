@@ -234,6 +234,16 @@ func TestFileLifecycleIntegration(t *testing.T) {
 		}
 		return files
 	}
+	listPage := func(who identity, query string) FilePage {
+		t.Helper()
+		response := request(who, "GET", "/api/files"+query, "", nil)
+		expect(response, 200)
+		var page FilePage
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.Items == nil {
+			t.Fatalf("file page %s: %v", response.Body, err)
+		}
+		return page
+	}
 
 	wantUsage := func(who identity, bytes, files int64, releasing ...int64) {
 		t.Helper()
@@ -514,9 +524,7 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	service.Policy.MaxFileBytes = policy.MaxFileBytes
 	expect(oversize, 413)
 	checkRejected(oversize, alice, "limit_exceeded", false, false)
-	listed := request(alice, "GET", "/api/files", "", nil)
-	expect(listed, 200)
-	if len(decode(listed)) != 2 {
+	if len(listPage(alice, "").Items) != 2 {
 		t.Fatal("unexpected published files")
 	}
 	var count int
@@ -570,9 +578,7 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE fss.file_metadata SET antivirus_status='clean' WHERE id=$1", files[1].ID); err != nil {
 		t.Fatal(err)
 	}
-	listed = request(alice, "GET", "/api/files", "", nil)
-	expect(listed, 200)
-	legacy := decode(listed)
+	legacy := listPage(alice, "").Items
 	if len(legacy) != 1 || legacy[0].ID != files[1].ID || legacy[0].AntivirusStatus != "clean" {
 		t.Fatalf("historical clean file: %+v", legacy)
 	}
@@ -635,6 +641,57 @@ func TestFileLifecycleIntegration(t *testing.T) {
 	}
 	service.Policy.QuotaBytes = policy.QuotaBytes
 	service.Policy.QuotaFiles = policy.QuotaFiles
+
+	t.Run("keyset pages", func(t *testing.T) {
+		pager := create("pager")
+		names := []string{"p1", "p2", "p3", "p4", "p5"}
+		expect(upload(pager, names, names), 201)
+		if _, err := pool.Exec(ctx, "UPDATE fss.file_metadata SET upload_date='2026-01-02T03:04:05.123456Z' WHERE owner_id=$1",
+			pager.p.UserID); err != nil {
+			t.Fatal(err)
+		}
+		first := listPage(pager, "?limit=2")
+		if len(first.Items) != 2 || first.NextCursor == "" {
+			t.Fatalf("first page: %+v", first)
+		}
+		var ids []int64
+		page := first
+		for {
+			for _, f := range page.Items {
+				ids = append(ids, f.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			page = listPage(pager, "?limit=2&cursor="+page.NextCursor)
+		}
+		if len(ids) != len(names) || !slices.IsSortedFunc(ids, func(a, b int64) int { return int(b - a) }) ||
+			len(slices.Compact(slices.Clone(ids))) != len(ids) {
+			t.Fatalf("paged ids with equal upload dates: %v", ids)
+		}
+		if whole := listPage(pager, ""); len(whole.Items) != len(names) || whole.NextCursor != "" {
+			t.Fatalf("default page: %+v", whole)
+		}
+
+		foreign := listPage(alice, "?limit=1")
+		if foreign.NextCursor == "" {
+			t.Fatal("alice needs another page")
+		}
+		rest := listPage(pager, "?cursor="+foreign.NextCursor)
+		for _, f := range rest.Items {
+			if !slices.Contains(ids, f.ID) {
+				t.Fatalf("cursor from another owner exposed file %d", f.ID)
+			}
+		}
+		for _, query := range []string{"?limit=0", fmt.Sprintf("?limit=%d", policy.FilePageSize+1), "?cursor=bad!", "?cursor=MS4y="} {
+			response := request(pager, "GET", "/api/files"+query, "", nil)
+			expect(response, 400)
+			var problem struct{ Code string }
+			if err := json.Unmarshal(response.Body.Bytes(), &problem); err != nil || problem.Code != "invalid_request" {
+				t.Fatalf("%s: %s", query, response.Body)
+			}
+		}
+	})
 
 	revoked := create("revokedupload")
 	revokedCreated := createUpload(revoked, "revoked.txt", len("not published"))

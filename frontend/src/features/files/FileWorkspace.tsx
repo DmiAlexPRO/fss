@@ -2,15 +2,25 @@ import {
   DeleteOutlined,
   DownloadOutlined,
   FileOutlined,
+  InfoCircleOutlined,
   InboxOutlined,
   ReloadOutlined,
 } from '@ant-design/icons'
-import { useMutation, useQuery } from '@tanstack/react-query'
-import { Button, Empty, Modal, Table, Tag, type TableProps } from 'antd'
-import { useEffect, useRef, useState } from 'react'
-import { api, downloadFailure, describe, outcomeUnknown, type FileMeta } from '../../api/client'
+import { useInfiniteQuery, useMutation, useQuery, type InfiniteData } from '@tanstack/react-query'
+import { Button, Empty, Modal, Spin, Table, Tag, type TableProps } from 'antd'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  api,
+  downloadFailure,
+  describe,
+  outcomeUnknown,
+  type FileMeta,
+  type FilePage,
+} from '../../api/client'
 import { failure, Notice, useRetrySeconds, type Feedback } from '../../shared/ui/feedback'
 import { formatBytes, formatDate } from '../../shared/lib/format'
+import { useElementHeight } from '../../shared/lib/useElementHeight'
+import { virtualRowsFrom } from '../../shared/ui/VirtualList'
 import { existingSelection, fileExtension } from './batch'
 import {
   filesKey,
@@ -22,6 +32,17 @@ import {
 } from '../auth/session'
 import { StorageIndicator } from './StorageIndicator'
 import { UploadPanel } from './UploadPanel'
+import { FileDetails } from './FileDetails'
+
+const fallbackTableHeight = 480
+const loadMoreDistance = 240
+
+function loadedFiles(data?: InfiniteData<FilePage, unknown>) {
+  const seen = new Set<number>()
+  return (data?.pages ?? []).flatMap((page) =>
+    page.items.filter((file) => !seen.has(file.id) && seen.add(file.id)),
+  )
+}
 
 function downloadHref(id: number) {
   return `/api/files/${id}/download`
@@ -43,6 +64,7 @@ export function FileWorkspace({
   const { filePolicy: policy } = scope.session
   const [selected, setSelected] = useState<number[]>([])
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [detailsId, setDetailsId] = useState<number>()
   const [feedback, setFeedback] = useState<Feedback>()
   const [downloadIssue, setDownloadIssue] = useState<Feedback>()
   const [retryAt, setRetryAt] = useState(0)
@@ -57,6 +79,8 @@ export function FileWorkspace({
   const downloadRetryAt = downloadIssue?.retryAt ?? 0
   const downloadSeconds = useRetrySeconds(downloadRetryAt)
   const queryKey = filesKey(scope)
+  const clearFeedback = useCallback(() => setFeedback(undefined), [])
+  const clearDownloadIssue = useCallback(() => setDownloadIssue(undefined), [])
 
   async function read<T>(
     querySignal: AbortSignal,
@@ -74,7 +98,16 @@ export function FileWorkspace({
     }
   }
 
-  const list = useQuery({ queryKey, queryFn: ({ signal }) => read(signal, api.files) })
+  const list = useInfiniteQuery({
+    queryKey,
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ signal, pageParam }) =>
+      read(signal, (id, signal, seconds) =>
+        api.files(id, { limit: policy.filePageSize, cursor: pageParam }, signal, seconds),
+      ),
+    getNextPageParam: (page) => page.nextCursor,
+  })
+  const files = useMemo(() => loadedFiles(list.data), [list.data])
   const storage = useQuery({
     queryKey: storageKey(scope),
     queryFn: ({ signal }) => read(signal, api.storage),
@@ -98,13 +131,41 @@ export function FileWorkspace({
 
   useEffect(() => {
     if (!list.data) return
-    const available = new Set(list.data.map((file) => file.id))
+    const available = new Set(files.map((file) => file.id))
     setSelected((ids) => existingSelection(ids, available))
-  }, [list.data, list.dataUpdatedAt])
+  }, [list.data, list.dataUpdatedAt, files])
 
-  const available = new Set(list.data?.map((file) => file.id))
+  const available = new Set(files.map((file) => file.id))
   const selection = existingSelection(selected, available)
   const limitExceeded = selection.length > policy.maxDeleteIds
+  const virtualRows = files.length >= virtualRowsFrom || list.hasNextPage
+  const [measureRegion, tableHeight] = useElementHeight<HTMLDivElement>(
+    fallbackTableHeight,
+    '.ant-table-thead',
+  )
+  const region = useRef<HTMLDivElement | null>(null)
+  const tableRegion = useCallback(
+    (node: HTMLDivElement | null) => {
+      region.current = node
+      measureRegion(node)
+    },
+    [measureRegion],
+  )
+  const canLoadMore = list.hasNextPage && !list.isFetching && !list.isFetchNextPageError
+  const { fetchNextPage } = list
+
+  const loadMoreNear = useCallback(
+    (holder: HTMLElement | null | undefined) => {
+      if (!holder || !canLoadMore) return
+      if (holder.scrollHeight - holder.scrollTop - holder.clientHeight > loadMoreDistance) return
+      void fetchNextPage({ cancelRefetch: false })
+    },
+    [canLoadMore, fetchNextPage],
+  )
+
+  useEffect(() => {
+    loadMoreNear(region.current?.querySelector<HTMLElement>('.ant-table-tbody-virtual-holder'))
+  }, [loadMoreNear, files.length, tableHeight])
   const mutationsLocked = !active || busy || seconds > 0 || awaitingReconciliation
 
   async function reconcile() {
@@ -160,7 +221,11 @@ export function FileWorkspace({
     void withMutation(async () => {
       const ids = existingSelection(
         selection,
-        new Set(scope.queryClient.getQueryData<FileMeta[]>(queryKey)?.map((file) => file.id)),
+        new Set(
+          loadedFiles(
+            scope.queryClient.getQueryData<InfiniteData<FilePage, unknown>>(queryKey),
+          ).map((file) => file.id),
+        ),
       )
       if (!ids.length) return
       if (ids.length > scope.session.filePolicy.maxDeleteIds) {
@@ -202,13 +267,14 @@ export function FileWorkspace({
     {
       title: 'Имя файла',
       dataIndex: 'fileName',
+      width: 240,
       render: (name: string) => (
         <div className="file-name-cell">
           <div className="file-icon">
             <FileOutlined aria-hidden="true" />
           </div>
           <div className="file-name-text">
-            <span className="file-name" dir="auto">
+            <span className="file-name" dir="auto" title={name}>
               {name}
             </span>
             <small>{prettyExtension(name) || 'Без расширения'}</small>
@@ -216,22 +282,12 @@ export function FileWorkspace({
         </div>
       ),
     },
-    {
-      title: 'Тип',
-      dataIndex: 'mimeType',
-      width: 190,
-      render: (mime: string) => (
-        <span className="file-mime" title="Определён по первым байтам файла">
-          {mime}
-        </span>
-      ),
-    },
-    { title: 'Размер', dataIndex: 'fileSize', width: 105, render: formatBytes },
-    { title: 'Дата загрузки', dataIndex: 'uploadDate', width: 166, render: formatDate },
+    { title: 'Размер', dataIndex: 'fileSize', width: 100, render: formatBytes },
+    { title: 'Дата загрузки', dataIndex: 'uploadDate', width: 170, render: formatDate },
     {
       title: 'Антивирус',
       dataIndex: 'antivirusStatus',
-      width: 223,
+      width: 150,
       render: (value: FileMeta['antivirusStatus']) => (
         <Tag className="antivirus-tag" color={value === 'clean' ? 'success' : undefined}>
           {value === 'clean' ? 'Угроз не обнаружено при проверке' : 'Не проверен антивирусом'}
@@ -241,18 +297,24 @@ export function FileWorkspace({
     {
       title: 'Действия',
       key: 'actions',
-      width: 105,
+      width: 96,
       align: 'right',
       render: (_, file) => (
-        <Button
-          type="text"
-          icon={<DownloadOutlined aria-hidden="true" />}
-          disabled={!active || downloadSeconds > 0}
-          onClick={() => void download(file.id)}
-          aria-label={`Скачать ${file.fileName}`}
-        >
-          <span className="download-label">Скачать</span>
-        </Button>
+        <div className="file-row-actions">
+          <Button
+            type="text"
+            icon={<InfoCircleOutlined aria-hidden="true" />}
+            onClick={() => setDetailsId(file.id)}
+            aria-label={`Сведения о файле ${file.fileName}`}
+          />
+          <Button
+            type="text"
+            icon={<DownloadOutlined aria-hidden="true" />}
+            disabled={!active || downloadSeconds > 0}
+            onClick={() => void download(file.id)}
+            aria-label={`Скачать ${file.fileName}`}
+          />
+        </div>
       ),
     },
   ]
@@ -267,7 +329,7 @@ export function FileWorkspace({
         <Button
           ref={refreshButton}
           icon={<ReloadOutlined aria-hidden="true" />}
-          loading={list.isFetching}
+          loading={list.isFetching && !list.isFetchingNextPage}
           disabled={!active || busy}
           onClick={() => void reconcile()}
         >
@@ -302,66 +364,78 @@ export function FileWorkspace({
         onPublished={() => void reconcile()}
       />
 
-      <Notice feedback={feedback} seconds={seconds} />
-      <Notice feedback={downloadIssue} seconds={downloadSeconds} />
-      <section className="file-list" aria-labelledby="files-list-heading">
-        {listTitle}
-        {limitExceeded && (
-          <Notice
-            feedback={{
-              type: 'error',
-              message: `Можно удалить до ${policy.maxDeleteIds} файлов за раз.`,
-            }}
-          />
-        )}
-        {list.isError && (
-          <Notice
-            feedback={{
-              type: 'error',
-              message: `Не удалось обновить список. ${describe(list.error)}`,
-            }}
-          />
-        )}
-        <div className="table-region">
-          <Table<FileMeta>
-            aria-label="Ваши файлы"
-            rowKey="id"
-            pagination={false}
-            dataSource={list.data}
-            columns={columns}
-            loading={list.isPending && !list.isError}
-            locale={{
-              emptyText:
-                list.isPending || list.isError ? (
-                  <span />
-                ) : (
-                  <Empty
-                    image={<InboxOutlined aria-hidden="true" className="empty-icon" />}
-                    description={
-                      <div className="empty-body">
-                        <strong>Пока нет файлов</strong>
-                        <span>Выберите файлы для первой загрузки.</span>
-                      </div>
-                    }
-                  />
-                ),
-            }}
-            rowSelection={{
-              selectedRowKeys: selection,
-              onChange: (keys) =>
-                setSelected(keys.filter((key): key is number => typeof key === 'number')),
-              getCheckboxProps: (file) => ({
-                disabled: !active || busy,
-                'aria-label': `Выбрать ${file.fileName}`,
-              }),
-              getTitleCheckboxProps: () => ({
-                'aria-label': 'Выбрать все файлы',
-                disabled: !active || busy,
-              }),
-            }}
-          />
-        </div>
-      </section>
+      <div className="file-column">
+        <Notice feedback={feedback} seconds={seconds} onClose={clearFeedback} />
+        <Notice feedback={downloadIssue} seconds={downloadSeconds} onClose={clearDownloadIssue} />
+        <section className="file-list" aria-labelledby="files-list-heading">
+          {listTitle}
+          {limitExceeded && (
+            <Notice
+              feedback={{
+                type: 'error',
+                message: `Можно удалить до ${policy.maxDeleteIds} файлов за раз.`,
+              }}
+            />
+          )}
+          {list.isError && (
+            <Notice
+              feedback={{
+                type: 'error',
+                message: `Не удалось обновить список. ${describe(list.error)}`,
+              }}
+            />
+          )}
+          <div ref={tableRegion} className="table-region" data-virtual={virtualRows}>
+            <Table<FileMeta>
+              aria-label="Ваши файлы"
+              rowKey="id"
+              pagination={false}
+              virtual={virtualRows}
+              scroll={virtualRows ? { y: tableHeight } : undefined}
+              dataSource={files}
+              onScroll={(event) => loadMoreNear(event.currentTarget)}
+              columns={columns}
+              loading={list.isPending && !list.isError}
+              locale={{
+                emptyText:
+                  list.isPending || list.isError ? (
+                    <span />
+                  ) : (
+                    <Empty
+                      image={<InboxOutlined aria-hidden="true" className="empty-icon" />}
+                      description={
+                        <div className="empty-body">
+                          <strong>Пока нет файлов</strong>
+                          <span>Выберите файлы для первой загрузки.</span>
+                        </div>
+                      }
+                    />
+                  ),
+              }}
+              rowSelection={{
+                columnWidth: 48,
+                selectedRowKeys: selection,
+                onChange: (keys) =>
+                  setSelected(keys.filter((key): key is number => typeof key === 'number')),
+                getCheckboxProps: (file) => ({
+                  disabled: !active || busy,
+                  'aria-label': `Выбрать ${file.fileName}`,
+                }),
+                getTitleCheckboxProps: () => ({
+                  'aria-label': 'Выбрать все файлы',
+                  disabled: !active || busy,
+                }),
+              }}
+            />
+            {list.isFetchingNextPage && (
+              <div className="list-more" role="status">
+                <Spin size="small" />
+                Загружаем ещё файлы…
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
       <Modal
         title="Удалить выбранные файлы?"
         open={active && confirmDelete}
@@ -385,6 +459,12 @@ export function FileWorkspace({
       >
         <p>Будет удалено файлов: {selection.length}. Восстановить их из списка невозможно.</p>
       </Modal>
+      <FileDetails
+        file={active ? files.find((file) => file.id === detailsId) : undefined}
+        canDownload={active && downloadSeconds === 0}
+        onDownload={(id) => void download(id)}
+        onClose={() => setDetailsId(undefined)}
+      />
     </div>
   )
 }

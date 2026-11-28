@@ -289,7 +289,7 @@ func checkFileCrashpoints(t *testing.T, options Options, root string, principal 
 			assertFileTestCleanup(t, ctx, service.Pool, root, principal.UserID, keys)
 			handler := fileTestHandler(service)
 			rec := fileTestCall(t, handler, fileTestRequest(ctx, principal, token, "GET", "/api/files", "", nil), 200)
-			if strings.TrimSpace(rec.Body.String()) != "[]" {
+			if strings.TrimSpace(rec.Body.String()) != `{"items":[]}` {
 				t.Fatalf("unexpected files after restart: %s", rec.Body)
 			}
 			for _, id := range ids {

@@ -11,6 +11,7 @@ const policy: FilePolicy = {
   uploadChunkBytes: 1_048_576,
   uploadExpirySeconds: 604_800,
   maxDeleteIds: 100,
+  filePageSize: 50,
   quotaBytes: 2_147_483_648,
   quotaFiles: 1000,
   maxFilenameBytes: 255,
@@ -71,6 +72,18 @@ function publishIfComplete(
   }
   fixture.files.unshift(upload.file)
   fixture.uploads = fixture.uploads.filter((entry) => entry !== upload)
+}
+
+function filePage(files: FileMeta[], query: URLSearchParams) {
+  const limit = Number(query.get('limit') ?? policy.filePageSize)
+  const cursor = query.get('cursor')
+  const start = cursor === null ? 0 : Number(cursor.replace(/^after-/, ''))
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > policy.filePageSize || !(start >= 0)) {
+    return fixtureError(400, 'invalid_request')
+  }
+  const end = start + limit
+  const items = files.slice(start, end)
+  return { json: end < files.length ? { items, nextCursor: `after-${end}` } : { items } }
 }
 
 export function fixtureError(status: number, code: string, retryAfterSeconds?: number) {
@@ -172,7 +185,7 @@ export async function mockApi(
       return
     }
     if (path === '/api/files' && method === 'GET') {
-      await route.fulfill({ json: fixture.files })
+      await route.fulfill(filePage(fixture.files, new URL(request.url()).searchParams))
       return
     }
     if (path === '/api/storage' && method === 'GET') {

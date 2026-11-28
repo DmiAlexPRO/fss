@@ -97,6 +97,7 @@ services:
       FSS_MAX_FILE_BYTES: ${FSS_MAX_FILE_BYTES:?задайте в .env, пример в .env.example}
       FSS_UPLOAD_EXPIRY_SECONDS: ${FSS_UPLOAD_EXPIRY_SECONDS:?задайте в .env, пример в .env.example}
       FSS_MAX_DELETE_IDS: ${FSS_MAX_DELETE_IDS:?задайте в .env, пример в .env.example}
+      FSS_FILE_PAGE_SIZE: ${FSS_FILE_PAGE_SIZE:?задайте в .env, пример в .env.example}
       FSS_QUOTA_BYTES: ${FSS_QUOTA_BYTES:?задайте в .env, пример в .env.example}
       FSS_QUOTA_FILES: ${FSS_QUOTA_FILES:?задайте в .env, пример в .env.example}
       FSS_MAX_FILENAME_BYTES: ${FSS_MAX_FILENAME_BYTES:?задайте в .env, пример в .env.example}

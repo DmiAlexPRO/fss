@@ -260,17 +260,30 @@ paths:
   /files:
     get:
       operationId: listFiles
-      summary: Получить все опубликованные файлы владельца
+      summary: Получить страницу опубликованных файлов владельца
+      description: |
+        Сортировка по uploadDate и затем id по убыванию. Следующая страница запрашивается с
+        nextCursor предыдущей; курсор продолжает выборку после последней записи и не расширяет доступ:
+        возвращаются только файлы владельца действующей сессии. Некорректный или чужой по формату
+        курсор и limit вне диапазона дают 400 invalid_request.
       parameters:
         - $ref: "#/components/parameters/SessionHeader"
+        - name: limit
+          in: query
+          required: false
+          description: Размер страницы; по умолчанию и не более Session.filePolicy.filePageSize
+          schema: { type: integer, minimum: 1, maximum: 1000 }
+        - name: cursor
+          in: query
+          required: false
+          description: Непрозрачное значение nextCursor из предыдущей страницы
+          schema: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_-]+$" }
       responses:
         "200":
-          description: |
-            Сортировка по uploadDate и затем id по убыванию. Пустой список передаётся как [].
-            Число записей ограничено квотой владельца Session.filePolicy.quotaFiles.
+          description: Страница файлов. Пустая страница передаётся как items [] без nextCursor.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/FileList" }
+              schema: { $ref: "#/components/schemas/FilePage" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/SessionChanged" }
@@ -708,6 +721,7 @@ components:
         - uploadChunkBytes
         - uploadExpirySeconds
         - maxDeleteIds
+        - filePageSize
         - quotaBytes
         - quotaFiles
         - maxFilenameBytes
@@ -730,6 +744,13 @@ components:
             description: Через сколько секунд без новых частей незавершённая загрузка удаляется,
           }
         maxDeleteIds: { type: integer, minimum: 1 }
+        filePageSize:
+          {
+            type: integer,
+            minimum: 1,
+            maximum: 1000,
+            description: Размер страницы GET /files по умолчанию и наибольший limit,
+          }
         quotaBytes: { type: integer, minimum: 1 }
         quotaFiles: { type: integer, minimum: 1 }
         maxFilenameBytes:
@@ -756,6 +777,7 @@ components:
         uploadChunkBytes: 67108864
         uploadExpirySeconds: 604800
         maxDeleteIds: 100
+        filePageSize: 100
         quotaBytes: 2147483648
         quotaFiles: 1000
         maxFilenameBytes: 255
@@ -833,9 +855,20 @@ components:
           allOf:
             - $ref: "#/components/schemas/FileMeta"
           description: Есть, когда файл опубликован
-    FileList:
-      type: array
-      items: { $ref: "#/components/schemas/FileMeta" }
+    FilePage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FileMeta" }
+        nextCursor:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]+$"
+          description: Отсутствует на последней странице
     DeleteResult:
       type: object
       required: [deletedIds, errors]
@@ -883,7 +916,7 @@ components:
           schema: { $ref: "#/components/schemas/Session" }
     BadRequest:
       description: |
-        invalid_request для некорректного тела, ID, Upload-Offset, X-FSS-Session или части, переданной не полностью;
+        invalid_request для некорректного тела, ID, параметров страницы, Upload-Offset, X-FSS-Session или части, переданной не полностью;
         invalid_filename для недопустимого имени файла
       content:
         application/json:

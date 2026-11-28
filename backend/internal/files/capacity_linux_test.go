@@ -117,9 +117,9 @@ func TestCapacityIntegration(t *testing.T) {
 		t.Fatalf("upload error: %s (%v)", response, err)
 	}
 
-	var list []FileMeta
+	var list FilePage
 	response = call(http.MethodGet, "/api/files", "", nil, http.StatusOK)
-	if err := json.Unmarshal(response, &list); err != nil || len(list) != 1 || list[0].ID != id {
+	if err := json.Unmarshal(response, &list); err != nil || len(list.Items) != 1 || list.Items[0].ID != id {
 		t.Fatalf("rejected upload changed the file list: %s (%v)", response, err)
 	}
 

@@ -110,7 +110,11 @@ test('usage comes from storage reservations and reports stale values or exceeded
     await page.setViewportSize({ width: 375, height: 780 })
     await expect(meter).toBeVisible()
     await expect(page.getByText('8 из 7 файлов')).toBeVisible()
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      ),
+    ).toBeLessThanOrEqual(0)
     expect(browserErrors).toEqual([])
     await page.screenshot({ path: info.outputPath('storage-mobile.png') })
   } finally {
@@ -139,6 +143,29 @@ test('file picker accepts any extension and an empty file without extension', as
   await expect(batch.getByRole('listitem')).toHaveText(['opaque.custom'])
 })
 
+test('a long selection renders only visible rows in the upload picker', async ({
+  page,
+  context,
+}) => {
+  await mockApi(context)
+  await page.goto('/')
+  await page.locator('input[type=file]').setInputFiles(
+    Array.from({ length: 30 }, (_, index) => ({
+      name: `pick-${index + 1}.txt`,
+      mimeType: 'text/plain',
+      buffer: Buffer.from('x'),
+    })),
+  )
+  const batch = page.getByRole('list', { name: 'Файлы для загрузки' })
+  await expect(batch.getByRole('listitem').first()).toHaveText('pick-1.txt')
+  expect(await batch.getByRole('listitem').count()).toBeLessThan(30)
+  await expect(page.getByText('Выбрано файлов: 30')).toBeVisible()
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollHeight - innerHeight))
+    .toBeLessThanOrEqual(0)
+})
+
 test('chunked upload publishes the file and replaces an initially delayed list under strict CSP', async ({
   page,
   context,
@@ -165,11 +192,12 @@ test('chunked upload publishes the file and replaces an initially delayed list u
       })
       return false
     }
-    if (!request.url().endsWith('/api/files') || request.method() !== 'GET') return false
+    if (!new URL(request.url()).pathname.endsWith('/api/files') || request.method() !== 'GET')
+      return false
     if (++listCalls !== 1) return false
     delayedList.resolve()
     await releaseList.promise
-    await route.fulfill({ json: [file(3, 'stale.txt')] }).catch(() => undefined)
+    await route.fulfill({ json: { items: [file(3, 'stale.txt')] } }).catch(() => undefined)
     return true
   }
   try {
@@ -196,10 +224,26 @@ test('chunked upload publishes the file and replaces an initially delayed list u
     expect(created).toHaveLength(1)
     expect(created[0]).toMatchObject({ sessionId: oldId, csrf: '1' })
     await expect(page.getByText('Не проверен антивирусом')).toBeVisible()
-    await expect(page.getByRole('table').getByText('application/octet-stream')).toBeVisible()
     expect(listCalls).toBeGreaterThanOrEqual(2)
     releaseList.resolve()
     await expect(page.getByText('stale.txt')).toHaveCount(0)
+    await page.setViewportSize({ width: 1280, height: 420 })
+    const table = page.getByRole('table', { name: 'Ваши файлы' })
+    const tableWidth = async () => (await table.boundingBox())?.width
+    expect(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight)).toBe(
+      true,
+    )
+    const widthBefore = await tableWidth()
+    await page.getByRole('button', { name: 'Сведения о файле notes.txt' }).click()
+    const details = page.getByRole('dialog', { name: 'Сведения о файле' })
+    await expect(details).toBeVisible()
+    expect(await tableWidth()).toBe(widthBefore)
+    await expect(details).toContainText('application/octet-stream')
+    await expect(details).toContainText('2 500 000 байт')
+    await expect(details).toContainText('.txt')
+    await expect(details).toContainText('Не проверен антивирусом')
+    await details.getByRole('button', { name: 'Закрыть' }).click()
+    await expect(details).toBeHidden()
     await page.getByRole('button', { name: 'Убрать завершённые' }).click()
     await expect(queue).toHaveCount(0)
 
@@ -235,7 +279,11 @@ test('chunked upload publishes the file and replaces an initially delayed list u
     await expect(page.getByText('notes.txt', { exact: true })).toBeVisible()
     await expect(page.getByText('2,4 МБ', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Скачать notes.txt' })).toBeVisible()
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375)
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      ),
+    ).toBeLessThanOrEqual(0)
     await page.screenshot({ path: info.outputPath('workspace-mobile.png') })
   } finally {
     releaseList.resolve()
@@ -387,7 +435,7 @@ test('an unknown deletion and refresh attempts never replay it; confirmed partia
   let unknown = true
   fixture.custom = async (route) => {
     const request = route.request()
-    if (!request.url().endsWith('/api/files')) return false
+    if (!new URL(request.url()).pathname.endsWith('/api/files')) return false
     if (request.method() === 'DELETE' && unknown) {
       unknown = false
       expect(request.postDataJSON()).toEqual([3])
@@ -454,7 +502,7 @@ for (const source of ['focus', 'manual']) {
     const release = [deferred(), deferred()]
     let reads = 0
     fixture.custom = async (route) => {
-      if (!route.request().url().endsWith('/api/files')) return false
+      if (!new URL(route.request().url()).pathname.endsWith('/api/files')) return false
       if (route.request().method() === 'DELETE') {
         await route.abort('connectionreset')
         return true
@@ -463,7 +511,8 @@ for (const source of ['focus', 'manual']) {
       if (read !== 1 && read !== 2) return false
       started[read - 1].resolve()
       await release[read - 1].promise
-      if (read === 1) await route.fulfill({ json: [file(2, 'stale.txt')] }).catch(() => undefined)
+      if (read === 1)
+        await route.fulfill({ json: { items: [file(2, 'stale.txt')] } }).catch(() => undefined)
       else await route.fulfill(fixtureError(503, 'service_unavailable'))
       return true
     }
@@ -814,4 +863,54 @@ test('Retry-After delays an upload step and then continues automatically', async
   expect(
     fixture.calls.filter((call) => call.method === 'POST' && call.path === '/api/uploads'),
   ).toHaveLength(2)
+})
+
+test('a long file list renders only visible rows and keeps the last file reachable', async ({
+  page,
+  context,
+}) => {
+  const browserErrors = await watchBrowser(page)
+  const fixture = await mockApi(context)
+  fixture.files = Array.from({ length: 500 }, (_, index) =>
+    file(index + 1, `file-${index + 1}.txt`),
+  )
+  fixture.storage.usedFiles = 500
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Сведения о файле file-1.txt' })).toBeVisible()
+  expect(await page.locator('.ant-table-row').count()).toBeLessThan(50)
+  await expect(page.getByRole('button', { name: 'Сведения о файле file-500.txt' })).toHaveCount(0)
+  await page.locator('.ant-table-tbody-virtual-holder').hover()
+  const last = page.getByRole('button', { name: 'Сведения о файле file-500.txt' })
+  await expect(async () => {
+    await page.mouse.wheel(0, 10_000)
+    await expect(last).toBeVisible({ timeout: 500 })
+  }).toPass()
+  expect(await page.locator('.ant-table-row').count()).toBeLessThan(50)
+  expect(browserErrors).toEqual([])
+})
+
+test('scrolling to the end of the file list loads the remaining pages', async ({
+  page,
+  context,
+}) => {
+  const browserErrors = await watchBrowser(page)
+  const fixture = await mockApi(context)
+  const total = 130
+  fixture.files = Array.from({ length: total }, (_, index) =>
+    file(index + 1, `paged-${index + 1}.txt`),
+  )
+  fixture.storage.usedFiles = total
+  const listReads = () =>
+    fixture.calls.filter((call) => call.method === 'GET' && call.path === '/api/files').length
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Сведения о файле paged-1.txt' })).toBeVisible()
+  expect(listReads()).toBe(1)
+  await page.locator('.ant-table-tbody-virtual-holder').hover()
+  const last = page.getByRole('button', { name: `Сведения о файле paged-${total}.txt` })
+  await expect(async () => {
+    await page.mouse.wheel(0, 10_000)
+    await expect(last).toBeVisible({ timeout: 500 })
+  }).toPass()
+  expect(listReads()).toBe(3)
+  expect(browserErrors).toEqual([])
 })

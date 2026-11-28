@@ -53,11 +53,11 @@ func checkUploadCommitLoss(t *testing.T, options Options, root string, principal
 			list := func() []FileMeta {
 				t.Helper()
 				response := send(healthyAPI, fileTestRequest(ctx, principal, token, http.MethodGet, "/api/files", "", nil))
-				var metadata []FileMeta
-				if err := json.Unmarshal(response.Body.Bytes(), &metadata); response.Code != http.StatusOK || err != nil {
+				var page FilePage
+				if err := json.Unmarshal(response.Body.Bytes(), &page); response.Code != http.StatusOK || err != nil {
 					t.Fatalf("list: HTTP %d %s", response.Code, response.Body)
 				}
-				return metadata
+				return page.Items
 			}
 
 			previousFiles := len(list())
@@ -240,12 +240,12 @@ func checkDeleteCommitLoss(t *testing.T, healthy *Service, healthyAPI http.Handl
 	}
 
 	list := send(healthyAPI, http.MethodGet, "/api/files", nil)
-	var metadata []FileMeta
-	if err := json.Unmarshal(list.Body.Bytes(), &metadata); list.Code != http.StatusOK || err != nil {
+	var page FilePage
+	if err := json.Unmarshal(list.Body.Bytes(), &page); list.Code != http.StatusOK || err != nil {
 		t.Fatalf("list reconciliation: HTTP %d %s", list.Code, list.Body)
 	}
 	ownListed := false
-	for _, file := range metadata {
+	for _, file := range page.Items {
 		ownListed = ownListed || file.ID == ownID
 		if file.ID == foreignID {
 			t.Fatal("list revealed the foreign file")

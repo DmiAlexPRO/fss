@@ -12,11 +12,15 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { api, describe, sendChunk, type Upload } from '../../api/client'
 import { formatBytes, formatDate, formatDuration } from '../../shared/lib/format'
 import { Notice } from '../../shared/ui/feedback'
+import { VirtualList } from '../../shared/ui/VirtualList'
 import { refreshStorage, type Scope, type SessionController } from '../auth/session'
 import { validateFile } from './batch'
 import { fileFingerprint, UploadQueue, type QueueItem, type UploadTransport } from './uploadQueue'
 
 const noItems: readonly QueueItem[] = []
+const rowHeight = 66
+const pickedRowHeight = 36
+const listFallbackHeight = 320
 const ignore = () => () => undefined
 
 function uploadsKey(scope: Scope) {
@@ -80,7 +84,12 @@ function QueueRow({ item, queue }: { item: QueueItem; queue: UploadQueue }) {
       <span className="upload-row-name" title={name}>
         {name}
       </span>
-      <span className="upload-row-meta" data-error={item.state === 'failed'} role="status">
+      <span
+        className="upload-row-meta"
+        data-error={item.state === 'failed'}
+        role="status"
+        title={itemStatus(item)}
+      >
         {itemStatus(item)}
       </span>
       {item.state !== 'failed' && item.state !== 'waiting' && (
@@ -318,9 +327,26 @@ export function UploadPanel({
         </Button>
       </div>
       {selected.length > 0 && (
-        <div className="upload-details">
-          <ul className="picked-files" aria-label="Файлы для загрузки">
-            {selected.map(({ key, file }) => (
+        <>
+          <div className="upload-queue-heading">
+            <span>Выбрано файлов: {selected.length}</span>
+            <Button
+              type="link"
+              size="small"
+              onClick={() => selected.forEach(({ key }) => void queue?.remove(key))}
+            >
+              Очистить
+            </Button>
+          </div>
+          <VirtualList
+            label="Файлы для загрузки"
+            className="picked-files"
+            items={selected}
+            itemKey={(item) => item.key}
+            itemHeight={pickedRowHeight}
+            fallbackHeight={listFallbackHeight}
+          >
+            {({ key, file }) => (
               <li key={key}>
                 <FileOutlined aria-hidden="true" /> <span title={file.name}>{file.name}</span>
                 <Button
@@ -332,15 +358,9 @@ export function UploadPanel({
                   aria-label={`Убрать ${file.name} из загрузки`}
                 />
               </li>
-            ))}
-          </ul>
-          <Button
-            type="link"
-            onClick={() => selected.forEach(({ key }) => void queue?.remove(key))}
-          >
-            Очистить
-          </Button>
-        </div>
+            )}
+          </VirtualList>
+        </>
       )}
       {queue && started.length > 0 && (
         <>
@@ -352,11 +372,16 @@ export function UploadPanel({
               </Button>
             )}
           </div>
-          <ul className="upload-queue" aria-label="Загрузки">
-            {started.map((item) => (
-              <QueueRow key={item.key} item={item} queue={queue} />
-            ))}
-          </ul>
+          <VirtualList
+            label="Загрузки"
+            className="upload-queue"
+            items={started}
+            itemKey={(item) => item.key}
+            itemHeight={rowHeight}
+            fallbackHeight={listFallbackHeight}
+          >
+            {(item) => <QueueRow key={item.key} item={item} queue={queue} />}
+          </VirtualList>
         </>
       )}
       {unattended.length > 0 && (
@@ -368,15 +393,22 @@ export function UploadPanel({
             Чтобы продолжить, выберите тот же файл и нажмите «Загрузить» — передача продолжится с
             места обрыва.
           </p>
-          <ul className="upload-queue" aria-label="Незавершённые загрузки">
-            {unattended.map((upload) => (
+          <VirtualList
+            label="Незавершённые загрузки"
+            className="upload-queue"
+            items={unattended}
+            itemKey={(upload) => upload.id}
+            itemHeight={rowHeight}
+            fallbackHeight={listFallbackHeight}
+          >
+            {(upload) => (
               <PendingRow
                 key={upload.id}
                 upload={upload}
                 onCancel={() => void cancelPending(upload)}
               />
-            ))}
-          </ul>
+            )}
+          </VirtualList>
         </>
       )}
       {cancelIssue && (

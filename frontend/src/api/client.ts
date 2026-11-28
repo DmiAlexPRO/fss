@@ -1,6 +1,7 @@
 import type { components, operations } from './openapi'
 
 export type FileMeta = components['schemas']['FileMeta']
+export type FilePage = components['schemas']['FilePage']
 export type FilePolicy = components['schemas']['FilePolicy']
 export type StorageUsage = components['schemas']['StorageUsage']
 export type Session = components['schemas']['Session']
@@ -13,11 +14,13 @@ export type RevocationResult = components['schemas']['SessionRevocationResult']
 
 const sessionPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const maxOperationSeconds = 86_400
+const cursorPattern = /^[A-Za-z0-9_-]{1,64}$/
 const policyLimits = [
   'maxFileBytes',
   'uploadChunkBytes',
   'uploadExpirySeconds',
   'maxDeleteIds',
+  'filePageSize',
   'quotaBytes',
   'quotaFiles',
   'maxFilenameBytes',
@@ -83,8 +86,15 @@ function isFile(file: unknown): file is FileMeta {
   )
 }
 
-function isFileList(value: unknown): value is FileMeta[] {
-  return Array.isArray(value) && value.every(isFile)
+function isFilePage(value: unknown): value is FilePage {
+  return (
+    record(value) &&
+    Object.keys(value).every((key) => key === 'items' || key === 'nextCursor') &&
+    Array.isArray(value.items) &&
+    value.items.every(isFile) &&
+    (value.nextCursor === undefined ||
+      (typeof value.nextCursor === 'string' && cursorPattern.test(value.nextCursor)))
+  )
 }
 
 function isUpload(value: unknown): value is Upload {
@@ -342,8 +352,16 @@ export const api = {
     ),
   revoke: (id: string, body: Revocation, timeoutSeconds: number) =>
     request('/sessions', 'DELETE', 200, id, body, isRevocationResult, undefined, timeoutSeconds),
-  files: (id: string, signal: AbortSignal, timeoutSeconds: number) =>
-    request('/files', 'GET', 200, id, undefined, isFileList, signal, timeoutSeconds),
+  files: (
+    id: string,
+    page: { limit: number; cursor?: string },
+    signal: AbortSignal,
+    timeoutSeconds: number,
+  ) => {
+    const query = new URLSearchParams({ limit: String(page.limit) })
+    if (page.cursor !== undefined) query.set('cursor', page.cursor)
+    return request(`/files?${query}`, 'GET', 200, id, undefined, isFilePage, signal, timeoutSeconds)
+  },
   storage: (id: string, signal: AbortSignal, timeoutSeconds: number) =>
     request('/storage', 'GET', 200, id, undefined, isStorageUsage, signal, timeoutSeconds),
   deleteFiles: (id: string, ids: number[], signal: AbortSignal, timeoutSeconds: number) =>

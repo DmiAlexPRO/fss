@@ -254,27 +254,43 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var result []FileMeta
-	err := s.transaction(ctx, p, true, func(tx pgx.Tx) error {
-		rows, err := tx.Query(
-			ctx,
-			"SELECT "+metaColumns+" FROM fss.file_metadata"+
-				" WHERE owner_id=$1 AND state='ready' ORDER BY upload_date DESC,id DESC",
-			p.UserID,
-		)
+	limit, after, err := parsePageQuery(r.URL.Query(), s.Policy.FilePageSize)
+	if err != nil {
+		badRequest(w, r, "invalid_request", "Некорректные параметры страницы списка")
+		return
+	}
+
+	var page FilePage
+	err = s.transaction(ctx, p, true, func(tx pgx.Tx) error {
+		var rows pgx.Rows
+		var err error
+		if after == nil {
+			rows, err = tx.Query(ctx, listQuery+listOrder, p.UserID, limit+1)
+		} else {
+			rows, err = tx.Query(ctx, listQuery+" AND (upload_date,id)<($3,$4)"+listOrder,
+				p.UserID, limit+1, after.UploadDate, after.ID)
+		}
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		result, err = scanMeta(rows)
+		page.Items, err = scanMeta(rows)
 		return err
 	})
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	httpapi.WriteJSON(w, http.StatusOK, result)
+	if len(page.Items) > limit {
+		page.Items = page.Items[:limit]
+		last := page.Items[limit-1]
+		page.NextCursor = encodeCursor(pageKey{last.UploadDate, last.ID})
+	}
+	httpapi.WriteJSON(w, http.StatusOK, page)
 }
+
+const listQuery = "SELECT " + metaColumns + " FROM fss.file_metadata WHERE owner_id=$1 AND state='ready'"
+const listOrder = " ORDER BY upload_date DESC,id DESC LIMIT $2"
 
 type storageUsage struct {
 	UsedBytes      int64 `json:"usedBytes"`

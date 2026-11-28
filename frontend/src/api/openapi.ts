@@ -115,7 +115,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Получить все опубликованные файлы владельца */
+        /**
+         * Получить страницу опубликованных файлов владельца
+         * @description Сортировка по uploadDate и затем id по убыванию. Следующая страница запрашивается с
+         *     nextCursor предыдущей; курсор продолжает выборку после последней записи и не расширяет доступ:
+         *     возвращаются только файлы владельца действующей сессии. Некорректный или чужой по формату
+         *     курсор и limit вне диапазона дают 400 invalid_request.
+         */
         get: operations["listFiles"];
         put?: never;
         post?: never;
@@ -293,6 +299,7 @@ export interface components {
          *       "uploadChunkBytes": 67108864,
          *       "uploadExpirySeconds": 604800,
          *       "maxDeleteIds": 100,
+         *       "filePageSize": 100,
          *       "quotaBytes": 2147483648,
          *       "quotaFiles": 1000,
          *       "maxFilenameBytes": 255,
@@ -312,6 +319,8 @@ export interface components {
             /** @description Через сколько секунд без новых частей незавершённая загрузка удаляется */
             uploadExpirySeconds: number;
             maxDeleteIds: number;
+            /** @description Размер страницы GET /files по умолчанию и наибольший limit */
+            filePageSize: number;
             quotaBytes: number;
             quotaFiles: number;
             /** @description Максимальная длина имени файла в байтах UTF-8 */
@@ -372,7 +381,11 @@ export interface components {
             /** @description Есть, когда файл опубликован */
             file?: components["schemas"]["FileMeta"];
         };
-        FileList: components["schemas"]["FileMeta"][];
+        FilePage: {
+            items: components["schemas"]["FileMeta"][];
+            /** @description Отсутствует на последней странице */
+            nextCursor?: string;
+        };
         DeleteResult: {
             deletedIds: components["schemas"]["FileId"][];
             errors: {
@@ -410,7 +423,7 @@ export interface components {
             };
         };
         /**
-         * @description invalid_request для некорректного тела, ID, Upload-Offset, X-FSS-Session или части, переданной не полностью;
+         * @description invalid_request для некорректного тела, ID, параметров страницы, Upload-Offset, X-FSS-Session или части, переданной не полностью;
          *     invalid_filename для недопустимого имени файла
          */
         BadRequest: {
@@ -821,7 +834,12 @@ export interface operations {
     };
     listFiles: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Размер страницы; по умолчанию и не более Session.filePolicy.filePageSize */
+                limit?: number;
+                /** @description Непрозрачное значение nextCursor из предыдущей страницы */
+                cursor?: string;
+            };
             header: {
                 /**
                  * @description sessionId, с которым интерфейс начал операцию. Отсутствующее или неверно сформированное
@@ -835,16 +853,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /**
-             * @description Сортировка по uploadDate и затем id по убыванию. Пустой список передаётся как [].
-             *     Число записей ограничено квотой владельца Session.filePolicy.quotaFiles.
-             */
+            /** @description Страница файлов. Пустая страница передаётся как items [] без nextCursor. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["FileList"];
+                    "application/json": components["schemas"]["FilePage"];
                 };
             };
             400: components["responses"]["BadRequest"];

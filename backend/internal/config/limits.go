@@ -23,6 +23,7 @@ type FilePolicy struct {
 	UploadChunkBytes      int64  `json:"uploadChunkBytes"`
 	UploadExpirySeconds   int    `json:"uploadExpirySeconds"`
 	MaxDeleteIDs          int    `json:"maxDeleteIds"`
+	FilePageSize          int    `json:"filePageSize"`
 	QuotaBytes            int64  `json:"quotaBytes"`
 	QuotaFiles            int    `json:"quotaFiles"`
 	MaxFilenameBytes      int    `json:"maxFilenameBytes"`
@@ -37,6 +38,7 @@ func DefaultFilePolicy() FilePolicy {
 		UploadChunkBytes:      64 << 20,
 		UploadExpirySeconds:   7 * 86400,
 		MaxDeleteIDs:          100,
+		FilePageSize:          100,
 		QuotaBytes:            2 << 30,
 		QuotaFiles:            1000,
 		MaxFilenameBytes:      255,
@@ -159,6 +161,7 @@ func (s *Server) loadLimits() error {
 	p.UploadChunkBytes = r.number("FSS_UPLOAD_CHUNK_BYTES", p.UploadChunkBytes, 1<<20, 1<<30)
 	p.UploadExpirySeconds = r.integer("FSS_UPLOAD_EXPIRY_SECONDS", p.UploadExpirySeconds, 3600, maxUploadExpiry)
 	p.MaxDeleteIDs = r.integer("FSS_MAX_DELETE_IDS", p.MaxDeleteIDs, 1, 1000)
+	p.FilePageSize = r.integer("FSS_FILE_PAGE_SIZE", p.FilePageSize, 1, 1000)
 	p.QuotaBytes = r.number("FSS_QUOTA_BYTES", p.QuotaBytes, 1, maxQuotaBytes)
 	p.QuotaFiles = r.integer("FSS_QUOTA_FILES", p.QuotaFiles, 1, 10000)
 	p.MaxFilenameBytes = r.integer("FSS_MAX_FILENAME_BYTES", p.MaxFilenameBytes, 1, 1024)

@@ -26,7 +26,23 @@ export function useRetrySeconds(retryAt = 0) {
   return Math.max(0, Math.ceil((retryAt - now) / 1000))
 }
 
-export function Notice({ feedback, seconds }: { feedback?: Feedback; seconds?: number }) {
+const successVisibleMs = 6_000
+
+export function Notice({
+  feedback,
+  seconds,
+  onClose,
+}: {
+  feedback?: Feedback
+  seconds?: number
+  onClose?: () => void
+}) {
+  useEffect(() => {
+    if (feedback?.type !== 'success' || !onClose) return
+    const timer = window.setTimeout(onClose, successVisibleMs)
+    return () => window.clearTimeout(timer)
+  }, [feedback, onClose])
+
   if (!feedback) return null
   return (
     <Alert
@@ -35,6 +51,8 @@ export function Notice({ feedback, seconds }: { feedback?: Feedback; seconds?: n
       role={feedback.type === 'error' ? 'alert' : 'status'}
       message={feedback.message}
       description={seconds ? `Повтор доступен через ${seconds} с.` : undefined}
+      closable={onClose ? { 'aria-label': 'Закрыть уведомление' } : false}
+      onClose={onClose}
     />
   )
 }
