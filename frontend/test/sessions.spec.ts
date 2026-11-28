@@ -1,5 +1,13 @@
 import { expect, test } from '@playwright/test'
-import { file, fixtureError, mockApi, newId, oldId, watchBrowser } from './browser-fixture'
+import {
+  deferred,
+  file,
+  fixtureError,
+  mockApi,
+  newId,
+  oldId,
+  watchBrowser,
+} from './browser-fixture'
 
 test('session management asks for a fresh password and reauth failure preserves the files', async ({
   page,
@@ -137,6 +145,83 @@ test('session management displays more than five sessions when allowed by the se
   await expect(dialog.getByRole('checkbox')).toHaveCount(6)
 })
 
+test('returning to the login form checks the session and preserves the fields', async ({
+  page,
+  context,
+}) => {
+  const fixture = await mockApi(context, null)
+  await page.goto('/')
+  const login = page.getByLabel('Логин')
+  const password = page.getByLabel('Пароль', { exact: true })
+  const submit = page.getByRole('button', { name: 'Войти' })
+  const attempts = () =>
+    fixture.calls.filter((call) => call.path === '/api/session' && call.method === 'POST')
+  await login.fill('anna')
+  await password.fill('test-fixture-password')
+
+  const releaseCheck = deferred()
+  fixture.custom = async (route) => {
+    const request = route.request()
+    if (request.method() === 'GET' && new URL(request.url()).pathname === '/api/session') {
+      await releaseCheck.promise
+    }
+    return false
+  }
+  try {
+    const recheck = page.waitForRequest(
+      (request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/session',
+    )
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await recheck
+    await expect(login).toHaveValue('anna')
+    await expect(password).toHaveValue('test-fixture-password')
+    await expect(password).toBeFocused()
+    await expect(submit).toBeDisabled()
+    await page.keyboard.press('Enter')
+  } finally {
+    releaseCheck.resolve()
+  }
+
+  await expect(submit).toBeEnabled()
+  await expect(login).toHaveValue('anna')
+  await expect(password).toHaveValue('test-fixture-password')
+  await expect(password).toBeFocused()
+  expect(attempts()).toHaveLength(0)
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('button', { name: 'Сессии' })).toBeVisible()
+  expect(attempts()).toHaveLength(1)
+})
+
+test('login fields survive a failed focus recheck and a successful retry', async ({
+  page,
+  context,
+}) => {
+  const fixture = await mockApi(context, null)
+  await page.goto('/')
+  const login = page.getByLabel('Логин')
+  const password = page.getByLabel('Пароль', { exact: true })
+  await login.fill('anna')
+  await password.fill('test-fixture-password')
+
+  fixture.custom = async (route) => {
+    const request = route.request()
+    if (request.method() !== 'GET' || new URL(request.url()).pathname !== '/api/session') {
+      return false
+    }
+    await route.fulfill(fixtureError(503, 'service_unavailable'))
+    return true
+  }
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.getByRole('heading', { name: 'Не удалось проверить сессию' })).toBeVisible()
+  await expect(login).toBeHidden()
+  fixture.custom = undefined
+  await page.getByRole('button', { name: 'Проверить снова' }).click()
+  await expect(page.getByRole('button', { name: 'Войти' })).toBeEnabled()
+  await expect(login).toHaveValue('anna')
+  await expect(password).toHaveValue('test-fixture-password')
+  expect(fixture.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
+})
+
 test('login Retry-After survives a focus recheck and does not replay the request', async ({
   page,
   context,
@@ -161,8 +246,10 @@ test('login Retry-After survives a focus recheck and does not replay the request
   await expect(password).toHaveValue('test-fixture-password')
   await page.getByRole('button', { name: 'Войти' }).click()
   await expect(page.getByText('Слишком много запросов.', { exact: false })).toBeVisible()
+  const recheck = page.waitForResponse('**/api/session')
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-  await expect(page.getByText('Повтор входа временно ограничен.')).toBeVisible()
+  expect((await recheck).status()).toBe(204)
+  await expect(page.getByText('Слишком много запросов.', { exact: false })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Войти' })).toBeDisabled()
   await expect(page.getByRole('button', { name: 'Войти' })).toBeEnabled()
   expect(fixture.calls.filter((call) => call.method === 'POST')).toHaveLength(1)

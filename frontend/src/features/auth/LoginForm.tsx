@@ -6,7 +6,15 @@ import { failure, Notice, useRetrySeconds, type Feedback } from '../../shared/ui
 import { PasswordInput } from '../../shared/ui/PasswordInput'
 import type { SessionController } from './session'
 
-export function LoginForm({ controller }: { controller: SessionController }) {
+export function LoginForm({
+  controller,
+  checking,
+  hidden,
+}: {
+  controller: SessionController
+  checking: boolean
+  hidden: boolean
+}) {
   const [feedback, setFeedback] = useState<Feedback>()
   const [busy, setBusy] = useState(false)
   const [secret, setSecret] = useState('')
@@ -15,7 +23,13 @@ export function LoginForm({ controller }: { controller: SessionController }) {
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending.current || controller.authRetryAt > Date.now()) return
+    if (
+      pending.current ||
+      controller.snapshot().kind !== 'guest' ||
+      controller.authRetryAt > Date.now()
+    ) {
+      return
+    }
     const login = event.currentTarget.elements.namedItem('login')
     const password = event.currentTarget.elements.namedItem('password')
     if (!(login instanceof HTMLInputElement) || !(password instanceof HTMLInputElement)) return
@@ -38,7 +52,7 @@ export function LoginForm({ controller }: { controller: SessionController }) {
   }
 
   return (
-    <main className="auth-layout">
+    <main className="auth-layout" hidden={hidden}>
       <section className="auth-panel" aria-labelledby="login-heading">
         <div className="auth-header">
           <div className="auth-icon">
@@ -87,7 +101,7 @@ export function LoginForm({ controller }: { controller: SessionController }) {
             size="large"
             block
             loading={busy}
-            disabled={seconds > 0}
+            disabled={checking || seconds > 0}
           >
             Войти
           </Button>

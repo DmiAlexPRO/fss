@@ -10,6 +10,9 @@ export function App({ controller }: { controller: SessionController }) {
   const screen = useSyncExternalStore(controller.subscribe, controller.snapshot)
   const [notice, setNotice] = useState<{ feedback: Feedback; generation: number }>()
   const scope = screen.kind === 'guest' ? undefined : screen.scope
+  const keepLoginForm =
+    screen.kind === 'guest' ||
+    ((screen.kind === 'checking' || screen.kind === 'unavailable') && screen.keepLoginForm)
 
   useEffect(() => {
     const stop = controller.start()
@@ -39,8 +42,14 @@ export function App({ controller }: { controller: SessionController }) {
           active={screen.kind === 'ready'}
         />
       )}
-      {screen.kind === 'guest' && <LoginForm controller={controller} />}
-      {screen.kind === 'checking' && (
+      {keepLoginForm && (
+        <LoginForm
+          controller={controller}
+          checking={screen.kind === 'checking'}
+          hidden={screen.kind === 'unavailable'}
+        />
+      )}
+      {screen.kind === 'checking' && !screen.keepLoginForm && (
         <main className="auth-layout">
           <div className="screen-state" role="status">
             <Spin /> Проверяем сессию…

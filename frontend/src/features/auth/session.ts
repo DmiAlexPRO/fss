@@ -22,8 +22,8 @@ export type Scope = {
 }
 
 type Screen =
-  | { kind: 'checking'; scope?: Scope }
-  | { kind: 'unavailable'; scope?: Scope; issue: string }
+  | { kind: 'checking'; scope?: Scope; keepLoginForm?: boolean }
+  | { kind: 'unavailable'; scope?: Scope; issue: string; keepLoginForm?: boolean }
   | { kind: 'guest' }
   | { kind: 'ready'; scope: Scope }
 
@@ -189,12 +189,15 @@ export class SessionController {
       return this.check.promise
     }
     const oldScope = this.scope()
+    const keepLoginForm =
+      this.screen.kind === 'guest' ||
+      (this.screen.kind === 'unavailable' && this.screen.keepLoginForm)
     const controller = new AbortController()
     const generation = this.generation
     const check = { controller, refresh, promise: Promise.resolve() }
     this.check = check
     this.dirty = false
-    this.show({ kind: 'checking', scope: oldScope })
+    this.show({ kind: 'checking', scope: oldScope, keepLoginForm })
     check.promise = (async () => {
       let session: Session | null
       try {
@@ -202,7 +205,7 @@ export class SessionController {
       } catch (error) {
         if (this.check === check && generation === this.generation) {
           this.check = undefined
-          this.show({ kind: 'unavailable', scope: oldScope, issue: describe(error) })
+          this.show({ kind: 'unavailable', scope: oldScope, issue: describe(error), keepLoginForm })
         }
         return
       }
